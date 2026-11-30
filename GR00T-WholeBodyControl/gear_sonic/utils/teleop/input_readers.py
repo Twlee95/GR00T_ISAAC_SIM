@@ -4,7 +4,9 @@ PicoReader         -- pulls data from XRoboToolkit SDK (Pico headset).
 IsaacTeleopReader  -- in-process IsaacTeleop / CloudXR DeviceIO session.
 """
 
+import json
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -22,6 +24,8 @@ try:
     from gear_sonic.utils.teleop.isaac_teleop_client import IsaacTeleopClient
 except ImportError:
     IsaacTeleopClient = None
+
+from gear_sonic.utils.teleop import track_diag as _TRACK_DIAG  # SONIC_TRACK_DIAG=1 (read-only)
 
 
 class PicoReader:
@@ -190,6 +194,8 @@ def _quat_xyzw(orientation: Any) -> tuple[float, float, float, float] | None:
 # Number of joints in the IsaacTeleop FullBodyPosePicoT (XR_BD_body_tracking).
 # Mirrors core.BodyJointPico.NUM_JOINTS in IsaacTeleop's schema bindings.
 _NUM_BODY_JOINTS = 24
+_MIN_BODY_SPREAD_M = 0.001
+_MAX_QUATERNION_NORM_ERROR = 0.1
 
 _UNRECOGNISED_SCHEMA_LOGGED: set[str] = set()
 
@@ -214,9 +220,8 @@ def _log_unrecognised_schema_once(body_data: Any) -> None:
 def _body_data_to_24x7(body_data: Any) -> np.ndarray | None:
     """Convert ``FullBodyTrackerPico.get_body_pose().data`` to a (24, 7) array.
 
-    Returns ``None`` while no joint is valid (typical when the headset isn't
-    connected yet — every ``BodyJointPose.is_valid`` is False, the streamer
-    keeps polling and the C++ deploy doesn't see fake zero pose).
+    A complete frame has 24 finite positions and usable orientations. Native
+    samples must also mark all 24 joints valid.
 
     Two accepted schemas:
 
@@ -237,59 +242,53 @@ def _body_data_to_24x7(body_data: Any) -> np.ndarray | None:
     if body_data is None:
         return None
 
-    # Schema B: msgpack wire format (teleop_ros2_ref-compatible).
     positions = _attr_or_item(body_data, "joint_positions")
     orientations = _attr_or_item(body_data, "joint_orientations")
     if positions is not None and orientations is not None:
-        n = min(len(positions), len(orientations), _NUM_BODY_JOINTS)
-        if n == 0:
-            return None
-        body_poses = np.zeros((_NUM_BODY_JOINTS, 7), dtype=np.float32)
-        for i in range(n):
-            pos = _vec3(positions[i])
-            quat = _quat_xyzw(orientations[i])
-            if pos is None or quat is None:
-                continue
-            body_poses[i, :3] = pos
-            body_poses[i, 3:] = quat
-        return body_poses
-
-    # Schema A: native FullBodyPosePicoT — joints exposed via
-    # BodyJointsPico.joints(index) method (one BodyJointPose per call).
-    joints_container = getattr(body_data, "joints", None)
-    if joints_container is None:
-        _log_unrecognised_schema_once(body_data)
-        return None
-    get_joint = getattr(joints_container, "joints", None)
-    if not callable(get_joint):
-        _log_unrecognised_schema_once(body_data)
-        return None
-
-    body_poses = np.zeros((_NUM_BODY_JOINTS, 7), dtype=np.float32)
-    any_valid = False
-    for i in range(_NUM_BODY_JOINTS):
         try:
-            joint = get_joint(i)
-        except Exception:
-            continue
-        if joint is None:
-            continue
-        # Older builds may omit is_valid — default to True so we don't drop
-        # samples on schema drift; per-field validity falls out below.
-        if not getattr(joint, "is_valid", True):
-            continue
-        pose = getattr(joint, "pose", None)
-        if pose is None:
-            continue
-        pos = _vec3(getattr(pose, "position", None))
-        quat = _quat_xyzw(getattr(pose, "orientation", None))
+            complete = len(positions) == len(orientations) == _NUM_BODY_JOINTS
+        except TypeError:
+            return None
+        if not complete:
+            return None
+    else:
+        get_joint = getattr(getattr(body_data, "joints", None), "joints", None)
+        if not callable(get_joint):
+            _log_unrecognised_schema_once(body_data)
+            return None
+        positions, orientations = [], []
+        for i in range(_NUM_BODY_JOINTS):
+            try:
+                joint = get_joint(i)
+            except (IndexError, RuntimeError, ValueError):
+                return None
+            if not getattr(joint, "is_valid", False):
+                return None
+            pose = getattr(joint, "pose", None)
+            positions.append(getattr(pose, "position", None))
+            orientations.append(getattr(pose, "orientation", None))
+
+    body_poses = np.empty((_NUM_BODY_JOINTS, 7), dtype=np.float64)
+    for i, (position, orientation) in enumerate(zip(positions, orientations)):
+        try:
+            pos, quat = _vec3(position), _quat_xyzw(orientation)
+        except (TypeError, ValueError, OverflowError):
+            return None
         if pos is None or quat is None:
-            continue
+            return None
         body_poses[i, :3] = pos
         body_poses[i, 3:] = quat
-        any_valid = True
 
-    return body_poses if any_valid else None
+    if not np.isfinite(body_poses).all() or np.any(np.abs(body_poses) > np.finfo(np.float32).max):
+        return None
+    quat_norms = np.linalg.norm(body_poses[:, 3:], axis=1)
+    if np.any(np.abs(quat_norms - 1.0) > _MAX_QUATERNION_NORM_ERROR):
+        return None
+    spread = np.linalg.norm(body_poses[:, :3] - body_poses[0, :3], axis=1).max()
+    if spread <= _MIN_BODY_SPREAD_M:
+        return None
+    body_poses[:, 3:] /= quat_norms[:, None]
+    return body_poses.astype(np.float32)
 
 
 def _controller_inputs_to_dict_side(snapshot: Any) -> dict[str, Any] | None:
@@ -350,6 +349,8 @@ class IsaacTeleopReader:
     """
 
     STALE_TIMEOUT = 5.0
+    MAX_BODY_FRAME_AGE_NS = 250_000_000
+    SESSION_RETRY_INTERVAL = 2.0
 
     def __init__(
         self,
@@ -378,9 +379,12 @@ class IsaacTeleopReader:
         self._latest_controller: dict[str, Any] | None = None
         self._fps_ema = 0.0
         self._last_stamp_ns: int | None = None
+        self._last_capture_ns = 0
+        self._body_poll_cutoff_ns = 0
         self._last_new_data_time = time.monotonic()
         self._disconnected = threading.Event()
-        self._unrecognised_logged = False
+        self._debug_controllers = os.environ.get("SONIC_DEBUG_CONTROLLERS", "0") == "1"
+        self._next_controller_report = 0.0
 
     def start(self) -> None:
         self._client.start_streaming()
@@ -398,26 +402,113 @@ class IsaacTeleopReader:
 
     def get_latest(self) -> dict[str, Any] | None:
         with self._lock:
-            return self._latest
+            sample = self._latest
+            if sample and time.monotonic_ns() - sample["timestamp_ns"] <= self.MAX_BODY_FRAME_AGE_NS:
+                return sample
+            return None
+
+    def discard_body_samples(self) -> None:
+        """Require the next body sample to come from a poll started after this call."""
+        with self._lock:
+            self._body_poll_cutoff_ns = time.monotonic_ns()
+            self._latest = None
+            self._last_stamp_ns = None
+            self._fps_ema = 0.0
 
     def get_controller_data(self) -> dict[str, Any] | None:
         with self._ctrl_lock:
             return self._latest_controller
+
+    def _report_controller_inputs(self, controller, *, body_ready: bool, raw=None) -> None:
+        """Report the current read, rather than the cached controller values."""
+        if not self._debug_controllers:
+            return
+        now = time.monotonic()
+        if now < self._next_controller_report:
+            return
+        self._next_controller_report = now + 0.5
+        poses = {}
+        for side in ("left", "right"):
+            snapshot = (raw or {}).get(side + "_controller")
+            poses[side] = None
+            if snapshot is None:
+                continue
+            poses[side] = {}
+            for name in ("grip_pose", "aim_pose"):
+                tracked = _attr_or_item(snapshot, name)
+                pose = _attr_or_item(tracked, "pose")
+                poses[side][name] = {
+                    "valid": bool(_attr_or_item(tracked, "is_valid", False)),
+                    "position": _vec3(_attr_or_item(pose, "position")),
+                    "orientation_xyzw": _quat_xyzw(_attr_or_item(pose, "orientation")),
+                }
+        print("[PICO-INPUT] " + json.dumps({
+            "body_ready": body_ready,
+            "controllers": controller,
+            "controller_poses": poses,
+        }, sort_keys=True), flush=True)
+
+    def get_control_commands(self) -> list[str]:
+        return self._client.get_control_commands()
 
     @property
     def disconnected(self) -> bool:
         return self._disconnected.is_set()
 
     def clear_disconnect(self) -> None:
-        self._disconnected.clear()
-        self._last_new_data_time = time.monotonic()
-        self._last_stamp_ns = None
-        self._fps_ema = 0.0
+        with self._lock:
+            self._disconnected.clear()
+            self._last_new_data_time = time.monotonic()
+            self._last_stamp_ns = None
+            self._fps_ema = 0.0
 
     def get_timestamp_ns(self) -> int:
-        with self._lock:
-            sample = self._latest
+        sample = self.get_latest()
         return int(sample["timestamp_ns"]) if sample else 0
+
+    def _store_body_sample(
+        self, body_poses: np.ndarray | None, poll_started_ns: int, capture_ns: int | None
+    ) -> dict[str, Any] | None:
+        # Both available clocks use host-monotonic nanoseconds. DeviceIO's
+        # untimestamped live wrapper falls back to the start of the SDK poll.
+        capture_ns = capture_ns if isinstance(capture_ns, int) and capture_ns > 0 else None
+        stamp_ns = capture_ns or poll_started_ns
+        with self._lock:
+            if min(stamp_ns, poll_started_ns) <= self._body_poll_cutoff_ns:
+                return None
+            age_ns = time.monotonic_ns() - stamp_ns
+            new_capture = capture_ns is None or capture_ns > self._last_capture_ns
+            newer_sample = self._last_stamp_ns is None or stamp_ns > self._last_stamp_ns
+            if body_poses is None or not 0 <= age_ns <= self.MAX_BODY_FRAME_AGE_NS:
+                self._latest = None
+            elif new_capture and newer_sample:
+                previous = self._last_stamp_ns
+                device_dt = (stamp_ns - previous) * 1e-9 if previous is not None else 0.0
+                if device_dt > 0:
+                    inst = 1.0 / device_dt
+                    self._fps_ema = inst if self._fps_ema == 0.0 else 0.9 * self._fps_ema + 0.1 * inst
+                self._last_stamp_ns = stamp_ns
+                if capture_ns is not None:
+                    self._last_capture_ns = capture_ns
+                self._last_new_data_time = time.monotonic()
+                if self._disconnected.is_set():
+                    logger.info("[IsaacTeleopReader] Fresh data received, connection restored")
+                    self._disconnected.clear()
+                self._latest = {
+                    "body_poses_np": body_poses,
+                    "timestamp_realtime": time.time(),
+                    "timestamp_monotonic": stamp_ns * 1e-9,
+                    "timestamp_ns": stamp_ns,
+                    "dt": device_dt,
+                    "fps": self._fps_ema,
+                }
+                return self._latest
+
+            if (time.monotonic() - self._last_new_data_time > self.STALE_TIMEOUT
+                    and not self._disconnected.is_set()):
+                logger.warning("[IsaacTeleopReader] No fresh full-body pose for %.1fs", self.STALE_TIMEOUT)
+                self._disconnected.set()
+            return None
 
     def _run(self) -> None:
         last_report = time.time()
@@ -426,7 +517,7 @@ class IsaacTeleopReader:
             if self._client._exit_stack is None:  # noqa: SLF001
                 now = time.monotonic()
                 if now >= _retry_at:
-                    _retry_at = now + 45.0
+                    _retry_at = now + self.SESSION_RETRY_INTERVAL
                     try:
                         self._client.start_streaming()
                     except Exception:
@@ -438,68 +529,31 @@ class IsaacTeleopReader:
                 raw = self._client._get_tracker_data()  # noqa: SLF001
             except Exception:
                 logger.exception("[IsaacTeleopReader] DeviceIO update failed")
-                time.sleep(self._period)
-                continue
-
-            if raw is None:
-                if (
-                    time.monotonic() - self._last_new_data_time > self.STALE_TIMEOUT
-                    and not self._disconnected.is_set()
-                ):
-                    logger.warning(
-                        "[IsaacTeleopReader] No DeviceIO data for %.1fs, flagging disconnect",
-                        self.STALE_TIMEOUT,
-                    )
-                    self._disconnected.set()
-                time.sleep(self._period)
-                continue
+                raw = None
 
             controller = _build_controller_dict(raw)
-            if controller is not None:
-                with self._ctrl_lock:
-                    self._latest_controller = controller
-
-            body_poses = _body_data_to_24x7(raw.get("full_body"))
-            if body_poses is None:
-                if not self._unrecognised_logged and not _attr_or_item(
-                    raw.get("full_body"), "joint_positions"
-                ):
-                    self._unrecognised_logged = True
-                time.sleep(self._period)
-                continue
-
-            stamp_ns = int(self._client.get_timestamp_ns())
-            prev_stamp_ns = self._last_stamp_ns
-            device_dt = ((stamp_ns - prev_stamp_ns) * 1e-9) if prev_stamp_ns is not None else 0.0
-            if device_dt > 0.0:
-                inst = 1.0 / device_dt
-                self._fps_ema = inst if self._fps_ema == 0.0 else (0.9 * self._fps_ema + 0.1 * inst)
-            self._last_stamp_ns = stamp_ns
-            self._last_new_data_time = time.monotonic()
-            if self._disconnected.is_set():
-                logger.info("[IsaacTeleopReader] Fresh data received, connection restored")
-                self._disconnected.clear()
-
-            sample = {
-                "body_poses_np": body_poses,
-                "timestamp_realtime": time.time(),
-                "timestamp_monotonic": time.monotonic(),
-                "timestamp_ns": stamp_ns,
-                "dt": device_dt,
-                "fps": self._fps_ema,
-            }
-            with self._lock:
-                self._latest = sample
+            with self._ctrl_lock:
+                self._latest_controller = controller
+            tracked = raw or {}
+            body_poses = _body_data_to_24x7(tracked.get("full_body"))
+            if _TRACK_DIAG.ACTIVE is not None:
+                _TRACK_DIAG.ACTIVE.observe(raw, body_poses)
+            sample = self._store_body_sample(
+                body_poses,
+                tracked["poll_started_ns"] if raw is not None else time.monotonic_ns(),
+                tracked.get("body_capture_ns"),
+            )
+            self._report_controller_inputs(controller, body_ready=sample is not None, raw=raw)
 
             now = time.time()
-            if now - last_report >= 5.0:
+            if sample is not None and now - last_report >= 5.0:
                 logger.info(
-                    "[IsaacTeleopReader] dt: %.2f ms, fps: %.2f",
-                    device_dt * 1000.0,
-                    self._fps_ema,
+                    "[IsaacTeleopReader] dt: %.2f ms, fps: %.2f (%s)",
+                    sample["dt"] * 1000.0,
+                    sample["fps"],
+                    "SDK capture clock" if tracked.get("body_capture_ns") else "host poll clock",
                 )
                 last_report = now
 
             time.sleep(self._period)
-
 

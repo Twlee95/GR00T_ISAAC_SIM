@@ -23,6 +23,19 @@ class DemoG1EnvCfg(LocomanipulationG1EnvCfg):
         super().__post_init__()
         self.episode_length_s = 3600.0
         self.sim.device = 'cuda:0'
+        act = self.scene.robot.actuators
+        act['legs'].effort_limit = {
+            '.*_hip_pitch_joint': 88.0, '.*_hip_yaw_joint': 88.0,
+            '.*_hip_roll_joint': 139.0, '.*_knee_joint': 139.0}
+        act['legs'].velocity_limit = {
+            '.*_hip_pitch_joint': 32.0, '.*_hip_yaw_joint': 32.0,
+            '.*_hip_roll_joint': 20.0, '.*_knee_joint': 20.0}
+        act['feet'].effort_limit = 50.0
+        act['feet'].velocity_limit = 37.0
+        act['waist'].effort_limit = {
+            'waist_yaw_joint': 88.0, 'waist_roll_joint': 50.0, 'waist_pitch_joint': 50.0}
+        act['waist'].velocity_limit = {
+            'waist_yaw_joint': 32.0, 'waist_roll_joint': 37.0, 'waist_pitch_joint': 37.0}
         self.scene.robot.actuators['arms'].effort_limit = {
             '.*_shoulder_pitch_joint': 25.0,
             '.*_shoulder_roll_joint': 25.0,

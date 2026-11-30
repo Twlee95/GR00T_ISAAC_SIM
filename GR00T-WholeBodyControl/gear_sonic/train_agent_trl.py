@@ -226,20 +226,8 @@ def main(config: OmegaConf):
     # Setup simulator similar to train_agent.py
 
     if simulator_type == "IsaacSim":
-        try:
-            with open("./rl/simulator/isaacsim/.isaacsim_version", encoding="utf-8") as f:
-                DEFAULT_ISAACSIM_VERSION = f.read().strip()
-        except FileNotFoundError:
-            DEFAULT_ISAACSIM_VERSION = "4.5"
-
-        if DEFAULT_ISAACSIM_VERSION == "4.5":
-            from isaaclab.app import AppLauncher
-        elif DEFAULT_ISAACSIM_VERSION == "4.2":
-            logger.warning("Using IsaacSim 4.2, replacing isaaclab with omni.isaac.lab")
-            from omni.isaac.lab.app import AppLauncher  # 4.2
-
-            # from isaaclab.app import AppLauncher # not working
-            # from omni.isaac.lab.app import AppLauncher
+        # This project targets Isaac Lab 3.0 GA / Isaac Sim 6.2.
+        from isaaclab.app import AppLauncher
 
         import argparse
 

@@ -207,6 +207,11 @@ teleop_vids/
 *.code-workspace
 # Motion/training data (large local datasets, not tracked in git)
 data/
+# SONIC runtime code and robot assets are not training datasets.
+!gear_sonic/data/
+gear_sonic/data/*
+!gear_sonic/data/robot_model/
+!gear_sonic/data/robot_model/**
 bones_seed_smpl/
 sonic_release/
 # Training output logs
@@ -219,3 +224,9 @@ models/
 # Downloaded from HuggingFace (hf download)
 sample_data/
 sonic_release/
+
+# Local CloudXR configuration and custom scene assets mounted at /share
+isaac-teleop-share/
+
+# Runtime floor material used by the Isaac simulator.
+!assets/textures/sonic_floor_grid.png

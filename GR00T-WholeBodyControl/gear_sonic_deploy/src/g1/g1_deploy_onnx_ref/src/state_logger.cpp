@@ -31,7 +31,8 @@ std::optional<std::map<std::string, std::variant<std::string, int, double, bool>
   return robot_config_;
 }
 
-StateLogger::StateLogger(std::string csv_dir, size_t ring_capacity, int num_joints, int num_actions, double dt_seconds, bool enable_csv, std::map<std::string, std::variant<std::string, int, double, bool>> robot_config)
+StateLogger::StateLogger(std::string csv_dir, size_t ring_capacity, int num_joints, int num_actions, double dt_seconds, bool enable_csv, std::map<std::string, std::variant<std::string, int, double, bool>> robot_config,
+                         bool backfill_history)
   : dt{dt_seconds},
   csv_path_(getLogsDir(enable_csv, csv_dir)),
   capacity_(ring_capacity > 0 ? ring_capacity : 1),
@@ -39,6 +40,7 @@ StateLogger::StateLogger(std::string csv_dir, size_t ring_capacity, int num_join
   configured_num_joints_(num_joints),
   configured_num_actions_(num_actions),
   enable_csv_(enable_csv),
+  backfill_history_(backfill_history),
 
   sink_base_quat_(enable_csv, csv_path_, "base_quat", "base_q", FileSink::HeaderType::QUATERNION),
   sink_base_ang_vel_(enable_csv, csv_path_, "base_ang_vel", "base_w", FileSink::HeaderType::XYZ),
@@ -186,11 +188,7 @@ std::vector<Entry> StateLogger::GetLatest(size_t n, bool newest_first) const {
     size_t idx = (start_ + size_ - 1 - i + capacity_) % capacity_;
     out.push_back(ring_[idx]);
   }
-  // Pad with zeros if requested more than available
-  if (out.size() < n) {
-    const size_t missing = n - out.size();
-    for (size_t i = 0; i < missing; ++i) { out.push_back(makeZeroEntry_()); }
-  }
+  padHistory_(out, n);
   // Reverse if oldest_first requested
   if (!newest_first) { std::reverse(out.begin(), out.end()); }
   return out;
@@ -202,9 +200,7 @@ std::vector<Entry> StateLogger::GetLatest(size_t n, double sample_dt_seconds, bo
   std::vector<Entry> out;
   if (n == 0) return out;
   if (size_ == 0) {
-    // Pad with zeros if requested more than available (consistent with first overload)
-    out.reserve(n);
-    for (size_t k = 0; k < n; ++k) { out.push_back(makeZeroEntry_()); }
+    padHistory_(out, n);
     return out;
   }
   out.reserve(n);
@@ -223,11 +219,7 @@ std::vector<Entry> StateLogger::GetLatest(size_t n, double sample_dt_seconds, bo
         const size_t idx = (start_ + size_ - 1 - offset + capacity_) % capacity_;
         out.push_back(ring_[idx]);
       }
-      // Pad with zeros if requested more than available
-      if (out.size() < n) {
-        const size_t missing = n - out.size();
-        for (size_t k = 0; k < missing; ++k) { out.push_back(makeZeroEntry_()); }
-      }
+      padHistory_(out, n);
       // Reverse if oldest_first requested
       if (!newest_first) { std::reverse(out.begin(), out.end()); }
       return out;
@@ -254,11 +246,7 @@ std::vector<Entry> StateLogger::GetLatest(size_t n, double sample_dt_seconds, bo
     i = (i + capacity_ - 1) % capacity_;
     scanned += 1;
   }
-  // Pad with zeros if requested more than available
-  if (out.size() < n) {
-    const size_t missing = n - out.size();
-    for (size_t k = 0; k < missing; ++k) { out.push_back(makeZeroEntry_()); }
-  }
+  padHistory_(out, n);
   // Reverse if oldest_first requested
   if (!newest_first) { std::reverse(out.begin(), out.end()); }
   return out;
@@ -469,6 +457,12 @@ void StateLogger::writeConfigMetadata_() {
   config_file.close();
   
   std::cout << "[StateLogger] Metadata written to: " << config_path << std::endl;
+}
+
+void StateLogger::padHistory_(std::vector<Entry>& entries, size_t count) const {
+  if (entries.size() >= count) return;
+  const Entry padding = backfill_history_ && !entries.empty() ? entries.back() : makeZeroEntry_();
+  entries.resize(count, padding);
 }
 
 Entry StateLogger::makeZeroEntry_() const {

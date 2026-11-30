@@ -1,0 +1,6 @@
+# Additional SONIC packages; retain Isaac's existing Torch/NumPy/OpenCV stack.
+cyclonedds==0.10.2
+scipy==1.17.0
+joblib==1.6.0
+msgpack==1.2.2
+PyYAML==6.0.3

@@ -45,6 +45,7 @@ def install():
     def official_render_settings(self):
         original_override(self)
         self.sim.render_interval = 2
-        self.sim.render.antialiasing_mode = "DLSS"
+        from gear_sonic.isaac_utils.rendering import configure_rtx_antialiasing
+        configure_rtx_antialiasing(self)
 
     sonic_env.ModularTrackingEnvCfg.override_settings = official_render_settings

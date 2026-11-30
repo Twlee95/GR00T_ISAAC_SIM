@@ -43,6 +43,7 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="Download GEAR-SONIC checkpoints from Hugging Face Hub"
     )
+    parser.add_argument("--sonic-v1-1", action="store_true", help="Download the matched SONIC v1.1 deployment model set")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -170,6 +171,8 @@ def download_sample_data(snapshot_download, repo_id, output_dir, token=None):
 
 def main():
     args = parse_args()
+    if args.sonic_v1_1 and (args.training or args.sample):
+        raise SystemExit("--sonic-v1-1 currently selects deployment files only")
     hf_hub_download, snapshot_download = _ensure_huggingface_hub()
 
     repo_root = Path(__file__).resolve().parent
@@ -211,7 +214,11 @@ def main():
 
     else:
         print("\n[Policy]")
-        for hf_filename, local_rel in POLICY_FILES:
+        policy_files = POLICY_FILES
+        if args.sonic_v1_1:
+            policy_files = [(f"sonic_v1_1/{name}", f"policy/sonic_v1_1/{name}")
+                            for name in ("model_encoder.onnx", "model_decoder.onnx", "observation_config.yaml")]
+        for hf_filename, local_rel in policy_files:
             download_file(
                 hf_hub_download, REPO_ID, hf_filename,
                 output_dir / local_rel, token=args.token,

@@ -8,6 +8,8 @@ from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 from gear_sonic.utils.mujoco_sim.base_sim import BaseSimulator
 
 
+
+## Unitree SDK의 통신 채널을 초기화하는 함수
 def init_channel(config: Dict[str, Any]) -> None:
     """
     Initialize the communication channel for simulator/robot communication.
@@ -15,6 +17,8 @@ def init_channel(config: Dict[str, Any]) -> None:
     Args:
         config: Configuration dictionary containing DOMAIN_ID and optionally INTERFACE
     """
+    ## DOMAIN_ID: DDS 참가자들이 같은 통신 도메인을 쓰도록 설정
+    ## INTERFACE: DDS 통신에 사용할 네트워크 인터페이스도 지정
     if config.get("INTERFACE", None):
         ChannelFactoryInitialize(config["DOMAIN_ID"], config["INTERFACE"])
     else:

@@ -96,6 +96,10 @@ parser.add_argument(
 parser.add_argument("--external_callback", default=None, help="Fully qualified path to an externally defined callback.")
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
+# GA derives camera rendering from configuration and no longer adds this CLI
+# switch. Keep the application's existing camera-selection option explicit.
+if "--enable_cameras" not in parser._option_string_actions:
+    parser.add_argument("--enable_cameras", action="store_true", help="Keep scene cameras for dataset recording.")
 # parse the arguments
 args_cli, remaining_args = parser.parse_known_args()
 
@@ -108,6 +112,9 @@ app_launcher_args = vars(args_cli)
 # launch the simulator
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
+
+from gear_sonic.isaac_utils.asset_behaviors import enable_asset_behavior_extensions
+enable_asset_behavior_extensions()
 
 # Call an external callback if requested.
 remaining_args_env_registration = None
@@ -129,8 +136,6 @@ from collections.abc import Callable
 import gymnasium as gym
 import torch
 
-import omni.ui as ui
-
 from isaaclab.devices import Se3Keyboard, Se3KeyboardCfg, Se3SpaceMouse, Se3SpaceMouseCfg
 from isaaclab.devices.openxr import remove_camera_configs
 from isaaclab.devices.teleop_device_factory import create_teleop_device
@@ -140,7 +145,6 @@ from gear_sonic.sonic_xr_pipeline.robot_dataset_capture import (
     RobotDatasetRecorderManagerCfg,
     install_robot_dataset_camera,
 )
-from isaaclab.envs.ui import EmptyWindow
 from isaaclab.managers import DatasetExportMode
 
 import isaaclab_mimic.envs  # noqa: F401
@@ -278,7 +282,9 @@ def create_environment_config(
         # If cameras are not enabled and XR is enabled, remove camera configs
         if not args_cli.enable_cameras:
             env_cfg = remove_camera_configs(env_cfg)
-        env_cfg.sim.render.antialiasing_mode = "DLSS"
+        legacy_render_cfg = getattr(env_cfg.sim, "render", None)
+        if legacy_render_cfg is not None:
+            legacy_render_cfg.antialiasing_mode = "DLSS"
 
     # modify configuration such that the environment runs indefinitely until
     # the goal is reached or other termination conditions are met
@@ -288,6 +294,19 @@ def create_environment_config(
     install_robot_dataset_camera(env_cfg)
     from gear_sonic.sonic_xr_pipeline.demo_cameras import install_demo_cameras
     install_demo_cameras(env_cfg)
+    if getattr(env_cfg.sim, "render", None) is None:
+        # GA owns RTX settings on camera renderer configs, rather than sim.render.
+        from isaaclab.sensors import CameraCfg
+        from isaaclab_physx.physics import PhysxCfg
+        from isaaclab_physx.renderers import IsaacRtxRendererCfg
+        from isaaclab_tasks.utils.presets import set_isaac_rtx_global_settings
+
+        env_cfg.sim.physics = PhysxCfg()
+        for scene_cfg in vars(env_cfg.scene).values():
+            if isinstance(scene_cfg, CameraCfg):
+                if scene_cfg.renderer_cfg is None:
+                    scene_cfg.renderer_cfg = IsaacRtxRendererCfg()
+                set_isaac_rtx_global_settings(scene_cfg.renderer_cfg, antialiasing_mode="DLSS")
     env_cfg.recorders: RobotDatasetRecorderManagerCfg = RobotDatasetRecorderManagerCfg()
     env_cfg.recorders.dataset_export_dir_path = output_dir
     env_cfg.recorders.dataset_filename = output_file_name
@@ -409,6 +428,9 @@ def setup_ui(label_text: str, env: gym.Env) -> InstructionDisplay:
     """
     instruction_display = InstructionDisplay(args_cli.xr)
     if not args_cli.xr:
+        import omni.ui as ui
+        from isaaclab.envs.ui import EmptyWindow
+
         window = EmptyWindow(env, "Instruction")
         with window.ui_window_elements["main_vstack"]:
             demo_label = ui.Label(label_text)

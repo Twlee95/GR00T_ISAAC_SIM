@@ -99,6 +99,9 @@
 #ifndef ZMQ_OUTPUT_HANDLER_HPP
 #define ZMQ_OUTPUT_HANDLER_HPP
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <iostream>
 #include <chrono>
@@ -121,6 +124,17 @@
  */
 class ZMQOutputHandler : public OutputInterface {
 public:
+    void set_recording_sample(const std::array<int64_t, 3>& dds_ns, int64_t target_ns,
+                              const std::array<double, 29>& policy, const std::array<double, 7>& left,
+                              const std::array<double, 7>& right) {
+        recording_dds_ns_ = dds_ns;
+        recording_target_ns_ = target_ns;
+        for (size_t i = 0; i < 29; ++i)
+            recording_target_[i] = default_angles[i] + policy[isaaclab_to_mujoco[i]] * g1_action_scale[i];
+        std::copy(left.begin(), left.end(), recording_target_.begin() + 29);
+        std::copy(right.begin(), right.end(), recording_target_.begin() + 36);
+    }
+
     static constexpr bool DEBUG_LOGGING = true;
 
     /**
@@ -230,6 +244,10 @@ public:
     }
 
 private:
+    std::array<int64_t, 3> recording_dds_ns_{};
+    int64_t recording_target_ns_{};
+    std::array<double, 43> recording_target_{};
+
     zmq::context_t realtime_debug_context_;                ///< ZMQ context (1 I/O thread).
     std::unique_ptr<zmq::socket_t> realtime_debug_socket_; ///< ZMQ PUB socket.
 
@@ -283,7 +301,15 @@ private:
         // Visualisation fields: output_data_map_.size() (typically 11)
         int num_state_fields = has_heading_state ? 20 : 18;
         int num_viz_fields = static_cast<int>(output_data_map_.size());
-        pk.pack_map(num_state_fields + num_viz_fields);
+        pk.pack_map(num_state_fields + num_viz_fields + 3);
+        pk.pack("recording_dds_ns");
+        pk.pack_array(3);
+        for (auto value : recording_dds_ns_) pk.pack(value);
+        pk.pack("recording_target_ns");
+        pk.pack(recording_target_ns_);
+        pk.pack("recording_target");
+        pk.pack_array(43);
+        for (auto value : recording_target_) pk.pack(value);
 
         // ---- State-logger fields ----
 

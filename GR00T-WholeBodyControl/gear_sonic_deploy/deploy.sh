@@ -235,8 +235,8 @@ show_usage() {
 INTERFACE_MODE="real"
 
 # Default configuration values (can be overridden by command line)
-CHECKPOINT_DEFAULT="policy/release/model"
-OBS_CONFIG_DEFAULT="policy/release/observation_config.yaml"
+CHECKPOINT_DEFAULT="policy/sonic_v1_1/model"
+OBS_CONFIG_DEFAULT="policy/sonic_v1_1/observation_config.yaml"
 PLANNER_DEFAULT="planner/target_vel/V2/planner_sonic.onnx"
 MOTION_DATA_DEFAULT="reference/example/"
 INPUT_TYPE_DEFAULT="manager"
@@ -251,6 +251,8 @@ MOTION_DATA="$MOTION_DATA_DEFAULT"
 INPUT_TYPE="$INPUT_TYPE_DEFAULT"
 OUTPUT_TYPE="$OUTPUT_TYPE_DEFAULT"
 ZMQ_HOST="$ZMQ_HOST_DEFAULT"
+MOTOR_GAIN_ARGS=()
+SIM_LOCKSTEP=0
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -265,6 +267,14 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             CHECKPOINT="$2"
+            shift 2
+            ;;
+        --motor-kp-scale|--motor-kd-scale)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: $1 requires motor indices=scale" >&2
+                exit 1
+            fi
+            MOTOR_GAIN_ARGS+=("$1" "$2")
             shift 2
             ;;
         --obs-config)
@@ -315,6 +325,11 @@ while [[ $# -gt 0 ]]; do
             ZMQ_HOST="$2"
             shift 2
             ;;
+        --sim-lockstep)
+            # Opt-in: one policy inference per tagged simulator state (SON1 handshake).
+            SIM_LOCKSTEP=1
+            shift
+            ;;
         sim|real)
             INTERFACE_MODE="$1"
             shift
@@ -326,6 +341,12 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# Isaac uses the v1.1 training gains, including unscaled ankle pitch gains.
+# Preserve the existing hardware tuning only for physical deployment.
+if [[ "$CHECKPOINT" == "policy/sonic_v1_1/model" && "$INTERFACE_MODE" != "sim" && ${#MOTOR_GAIN_ARGS[@]} -eq 0 ]]; then
+    MOTOR_GAIN_ARGS=(--motor-kp-scale 4,10=1.5 --motor-kd-scale 4,10=1.5)
+fi
 
 # ============================================================================
 # Display Header
@@ -384,6 +405,15 @@ EXTRA_ARGS=""
 if [[ "$ENV_TYPE" == "sim" ]]; then
     EXTRA_ARGS="--disable-crc-check"
     echo -e "${YELLOW}📋 Simulation mode: CRC check will be disabled${NC}"
+    echo ""
+fi
+if [[ "$SIM_LOCKSTEP" == "1" ]]; then
+    if [[ "$ENV_TYPE" != "sim" ]]; then
+        echo -e "${RED}Error: --sim-lockstep is only allowed in sim mode${NC}" >&2
+        exit 1
+    fi
+    EXTRA_ARGS="$EXTRA_ARGS --sim-lockstep"
+    echo -e "${YELLOW}📋 Simulation lockstep: one inference per tagged simulator state${NC}"
     echo ""
 fi
 
@@ -544,9 +574,13 @@ else
     echo -e "${YELLOW}📋 This will start the simulation control system.${NC}"
 fi
 echo ""
-read -p "$(echo -e ${GREEN}Proceed with deployment? [Y/n]: ${NC})" confirm
+if [[ "$ENV_TYPE" == "sim" && "${SONIC_SIM_AUTO_CONFIRM:-0}" == "1" ]]; then
+    confirm=Y
+else
+    read -r -p "$(echo -e ${GREEN}Proceed with deployment? [Y/n]: ${NC})" confirm
+fi
 
-if [[ "$confirm" =~ ^[Yy]$ ]] || [[ -z "$confirm" ]]; then
+if [[ "$confirm" =~ ^[[:space:]]*[Yy]?[[:space:]]*$ ]]; then
     echo ""
     echo -e "${GREEN}🚀 Starting deployment...${NC}"
     echo ""
@@ -560,6 +594,7 @@ if [[ "$confirm" =~ ^[Yy]$ ]] || [[ -z "$confirm" ]]; then
             --input-type "$INPUT_TYPE" \
             --output-type "$OUTPUT_TYPE" \
             --zmq-host "$ZMQ_HOST" \
+            "${MOTOR_GAIN_ARGS[@]}" \
             $EXTRA_ARGS
     else
         just run g1_deploy_onnx_ref "$TARGET" "$CHECKPOINT_DECODER" "$MOTION_DATA" \
@@ -568,7 +603,8 @@ if [[ "$confirm" =~ ^[Yy]$ ]] || [[ -z "$confirm" ]]; then
             --planner-file "$PLANNER" \
             --input-type "$INPUT_TYPE" \
             --output-type "$OUTPUT_TYPE" \
-            --zmq-host "$ZMQ_HOST"
+            --zmq-host "$ZMQ_HOST" \
+            "${MOTOR_GAIN_ARGS[@]}"
     fi
 else
     echo ""

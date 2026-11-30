@@ -64,23 +64,37 @@ class RobotDatasetRecorderManagerCfg(ActionStateRecorderManagerCfg):
 def install_robot_dataset_camera(env_cfg):
     """Attach an RGB camera to the physical G1 D435 link."""
 
+    training_urdf = bool(getattr(env_cfg.scene.robot.spawn, "asset_path", ""))
     env_cfg.scene.robot_pov_cam = CameraCfg(
         prim_path=(
+            "{ENV_REGEX_NS}/Robot/torso_link/RobotLearningCamera" if training_urdf else
             "{ENV_REGEX_NS}/Robot/torso_link/d435_link/"
             "RobotLearningCamera"
         ),
         update_period=0.0,
+        # 640x480 (4:3), the official SONIC data-collection camera size; GR00T N1.7
+        # preprocessing later resizes the shortest edge to 256. Was 341x256.
         width=640,
         height=480,
         data_types=["rgb"],
         spawn=sim_utils.PinholeCameraCfg(
-            focal_length=8.0,
+            # Match the real RealSense D435 RGB camera: horizontal FOV 69.4 deg (Intel datasheet).
+            # focal = aperture / (2 * tan(FOV / 2)) = 20.955 / (2 * tan(34.7 deg)) = 15.13 mm.
+            # Was focal_length=8.0 (105.3 deg horizontal).
+            focal_length=15.13,
+            horizontal_aperture=20.955,
             clipping_range=(0.1, 20.0),
         ),
         offset=CameraCfg.OffsetCfg(
             # D435 렌즈를 외장 앞으로 이동하고 G1 전방축(+X)에 정렬
-            pos=(0.0, 0.0, 0.0),
-            rot=(-0.4055798351764679, 0.40557971596717834, 0.5792279839515686, -0.5792279243469238),
-            convention="opengl",
+            # The training URDF has no D435 link; use a virtual torso mount.
+            # Training URDF: official Unitree g1_29dof_rev_1_0.urdf d435_joint on torso_link,
+            # xyz=(0.0576235, 0.01753, 0.42987), rpy=(0, 0.8307767239493009, 0) -> 47.6 deg
+            # pitched down. rot is (x, y, z, w) in the "world" convention (+X forward, +Z up).
+            # Was pos=(0.12, 0.0, 0.4), rot=identity (level, straight ahead).
+            pos=(0.0576235, 0.01753, 0.42987) if training_urdf else (0.0, 0.0, 0.0),
+            rot=(0.0, 0.40354529635239006, 0.0, 0.9149596678498247) if training_urdf else
+                (-0.4055798351764679, 0.40557971596717834, 0.5792279839515686, -0.5792279243469238),
+            convention="world" if training_urdf else "opengl",
         ),
     )

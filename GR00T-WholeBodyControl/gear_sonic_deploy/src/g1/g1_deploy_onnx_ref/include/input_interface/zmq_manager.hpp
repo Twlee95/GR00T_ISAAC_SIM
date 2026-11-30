@@ -48,6 +48,7 @@
 #include <cstring>
 #include <cmath>
 #include <array>
+#include <atomic>
 #include <thread>
 #include <chrono>
 #include <mutex>
@@ -58,6 +59,7 @@
 #include "zmq_packed_message_subscriber.hpp"
 #include "../localmotion_kplanner.hpp"  // For LocomotionMode enum
 #include "../math_utils.hpp"  // For normalize_vector
+#include "../sim_async_startup.hpp"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -79,6 +81,10 @@ class ZMQManager : public InputInterface {
       PLANNER = 0,         // Planner-only mode (self-managed planner topic)
       STREAMED_MOTION = 1  // ZMQ streamed motion mode (pose topic via ZMQEndpointInterface)
     };
+
+    sonic_sim::RequestedReference GetRequestedReference() const {
+      return requested_reference_.load();
+    }
 
     ZMQManager(
       const std::string& zmq_host,
@@ -240,6 +246,12 @@ class ZMQManager : public InputInterface {
 
           // Handle mode switching
           ManagedMode new_mode = latest_command_.planner ? ManagedMode::PLANNER : ManagedMode::STREAMED_MOTION;
+          if (latest_command_.stop) {
+            requested_reference_.store(sonic_sim::RequestedReference::None);
+          } else if (latest_command_.start) {
+            requested_reference_.store(latest_command_.planner ? sonic_sim::RequestedReference::Planner
+                                                               : sonic_sim::RequestedReference::Streamed);
+          }
           
           if (new_mode != active_mode_) {
             // Trigger safety reset on mode switch
@@ -376,6 +388,10 @@ class ZMQManager : public InputInterface {
                                        heading_state_buffer,
                                        has_planner, planner_state, movement_state_buffer,
                                        current_motion_mutex, report_temperature);
+          // Network Play must start POSE control as well as Planner control.
+          if (start_control_ && !stop_control_) {
+            operator_state.start = true;
+          }
         }
       }
     }
@@ -1228,6 +1244,7 @@ class ZMQManager : public InputInterface {
     // Mode / message state
     // ------------------------------------------------------------------
     ManagedMode active_mode_;           ///< Current operational mode (PLANNER or STREAMED_MOTION).
+    std::atomic<sonic_sim::RequestedReference> requested_reference_{sonic_sim::RequestedReference::None};
     
     std::mutex command_mutex_;          ///< Guards access to latest_command_.
     CommandMessage latest_command_;     ///< Most recent (or accumulated) command message.

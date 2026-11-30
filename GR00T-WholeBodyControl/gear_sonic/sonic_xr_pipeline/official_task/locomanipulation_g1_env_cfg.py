@@ -20,18 +20,18 @@ from isaaclab.sim.spawners.from_files.from_files_cfg import GroundPlaneCfg, UsdF
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.utils.configclass import configclass
 
-from isaaclab_tasks.manager_based.locomanipulation.pick_place import mdp as locomanip_mdp
-from isaaclab_tasks.manager_based.locomanipulation.pick_place.configs.action_cfg import AgileBasedLowerBodyActionCfg
-from isaaclab_tasks.manager_based.locomanipulation.pick_place.configs.agile_locomotion_observation_cfg import (
+# Isaac Lab 3.0 GA contributed task modules.
+from isaaclab_tasks.contrib.locomanip_pick_place import mdp as locomanip_mdp
+from isaaclab_tasks.contrib.locomanip_pick_place.configs.action_cfg import AgileBasedLowerBodyActionCfg
+from isaaclab_tasks.contrib.locomanip_pick_place.configs.agile_locomotion_observation_cfg import (
     AgileTeacherPolicyObservationsCfg,
 )
-from isaaclab_tasks.manager_based.manipulation.pick_place import mdp as manip_mdp
-
-from isaaclab_assets.robots.unitree import G1_29DOF_CFG
-
-from isaaclab_tasks.manager_based.locomanipulation.pick_place.configs.pink_controller_cfg import (  # isort: skip
+from isaaclab_tasks.contrib.locomanip_pick_place.configs.pink_controller_cfg import (
     G1_UPPER_BODY_IK_ACTION_CFG,
 )
+from isaaclab_tasks.contrib.pick_place import mdp as manip_mdp
+
+from isaaclab_assets.robots.unitree import G1_29DOF_CFG
 
 def contact_forces(env, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """손 링크별 접촉 합력 (world frame)."""
@@ -463,7 +463,13 @@ class LocomanipulationG1EnvCfg(ManagerBasedRLEnvCfg):
         self.actions.upper_body_ik.controller.urdf_path = f"{ISAACLAB_NUCLEUS_DIR}/Controllers/LocomanipulationAssets/unitree_g1_kinematics_asset/g1_29dof_with_hand_only_kinematics.urdf"  # noqa: E501
 
         # 팔 간 자체 충돌 활성화
-        self.scene.robot.spawn.articulation_props.enabled_self_collisions = True
+        articulation_props = self.scene.robot.spawn.articulation_props
+        # Lab 3.0 GA stores backend-specific schema fragments in a list.
+        # Earlier builds expose one combined properties object.
+        fragments = articulation_props if isinstance(articulation_props, (list, tuple)) else [articulation_props]
+        for fragment in fragments:
+            if hasattr(fragment, "enabled_self_collisions"):
+                fragment.enabled_self_collisions = True
         # 접촉 센서 활성화
         self.scene.robot.spawn.activate_contact_sensors = True
         self.xr = XrCfg(

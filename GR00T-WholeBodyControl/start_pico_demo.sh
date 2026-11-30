@@ -65,7 +65,8 @@ python3 -u gear_sonic/sonic_xr_pipeline/sonic_xr_teleop.py \
     --task Isaac-PickPlace-Demo-G1-Abs-v0 \
     --xr \
     --device cuda:0 \
-    --headless \
+    --viz none \
+    --enable_cameras \
     --no-auto_launch_cloudxr \
     --num_demos 0 \
     --dataset_file ./datasets/teleop_demo.hdf5 \

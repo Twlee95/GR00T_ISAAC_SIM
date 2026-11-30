@@ -57,6 +57,7 @@
 
 #include <zmq.hpp>
 #include <nlohmann/json.hpp>
+#include "../sim_policy_io_trace.hpp"
 
 /// @brief Detect whether the host CPU is little-endian.
 inline bool is_little_endian() {
@@ -350,6 +351,9 @@ class ZMQPackedMessageSubscriber {
                     << " data_bytes=" << offset << " fields=" << buffers.size() << std::endl;
         }
 
+        if (sonic_sim::PolicyIoTrace::Instance().Enabled()) {
+          sonic_sim::PolicyIoTrace::Instance().DecodedReceipt(topic_, decoded, buffers);
+        }
         if (on_decoded_) {
           on_decoded_(topic_, decoded, buffers); // Use configured topic, not extracted
         }
@@ -436,4 +440,3 @@ class ZMQPackedMessageSubscriber {
 };
 
 #endif // ZMQ_PACKED_MESSAGE_SUBSCRIBER_HPP
-

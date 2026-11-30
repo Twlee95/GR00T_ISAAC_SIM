@@ -23,8 +23,9 @@ class SimWrapper:
         self.robot_model = robot_model
         self.config = config
 
+        ## SONIC/Unitree 쪽과 시뮬레이터가 사용할 통신 경로를 먼저 준비하는 단계
         init_channel(config=self.config)
-
+    
         # Create simulator using factory
         self.sim = SimulatorFactory.create_simulator(
             config=self.config,

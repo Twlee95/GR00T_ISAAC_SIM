@@ -109,6 +109,9 @@ app_launcher_args = vars(args_cli)
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
+from gear_sonic.isaac_utils.asset_behaviors import enable_asset_behavior_extensions
+enable_asset_behavior_extensions()
+
 
 
 from gear_sonic.sonic_xr_newton.newton14_cubric_compat_patch import (
@@ -300,7 +303,8 @@ def create_environment_config(
         # If cameras are not enabled and XR is enabled, remove camera configs
         if not args_cli.enable_cameras:
             env_cfg = remove_camera_configs(env_cfg)
-        env_cfg.sim.render.antialiasing_mode = "DLSS"
+        from gear_sonic.isaac_utils.rendering import configure_rtx_antialiasing
+        configure_rtx_antialiasing(env_cfg)
 
     # modify configuration such that the environment runs indefinitely until
     # the goal is reached or other termination conditions are met

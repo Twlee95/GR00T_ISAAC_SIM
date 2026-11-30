@@ -110,6 +110,10 @@ public:
         mNative(__UT_DDS_NULL__)
     {
         UT_DDS_EXCEPTION_TRY
+        /*
+        * default_topic_qos는 TopicQos라는 통신설정값을 담은 자료형을 반환해줌
+        */
+        
 
         auto topicQos = participant->GetNative().default_topic_qos();
         qos.CopyToNativeQos(topicQos);

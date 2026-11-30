@@ -130,6 +130,21 @@ class StreamMode(Enum):
     PLANNER_FROZEN_UPPER_BODY = 3
     POSE_PAUSE = 4
     PLANNER_VR_3PT = 5
+    # POSE + stick-driven Dex3 thumb rotation (thumb_0); yaw frozen. Manager-only:
+    # deploy still sees POSE (streamed motion), so no deploy mode switch or reset.
+    MANIPULATION = 6
+
+
+# MANIPULATION mode: thumb_0 (rotation) rate control from the thumbstick y axes.
+# Stick up (+y) turns the thumb toward the index finger (thumb_0 < 0, both hands, URDF FK).
+THUMB0_LIMIT = 1.05  # [rad] dex3_hands.hpp MAX/MIN_LIMITS thumb_0 (URDF +-1.0472)
+THUMB0_RATE = float(os.environ.get("SONIC_THUMB0_RATE", "1.0"))  # [rad/s] at full stick
+# One stick (left y) drives both thumb_0 with the same angle: both joints rotate about +Y of
+# their palm frame (g1_29dof_with_hand.urdf), so equal angles are mirror-symmetric.
+# Clutch (POSE_PAUSE) on Isaac Teleop: click the right thumbstick once to engage, click again to
+# release (toggle on the press edge). Isaac Teleop reports no menu button (get_controller_inputs
+# returns False), so the official left-menu hold is unreachable there. SONIC_CLUTCH=0 disables it.
+CLUTCH_ON_RIGHT_STICK = os.environ.get("SONIC_CLUTCH", "1") != "0"
 
 
 ### Parse 3 point pose from SMPL
@@ -1235,6 +1250,94 @@ class ThreePointPose:
         print(f"[{self.log_prefix}] Wrist recalibration pending (neck preserved, measured q)")
 
 
+# ---------------------------------------------------------------------------
+# POSE-mode initial pose (GUI Play): hold an official G1 arm pose, then blend
+# to the operator.
+#
+# Pose: NVIDIA GR00T-WholeBodyControl decoupled_wbc G1SupplementalInfo
+#   ElbowPose.LOW default_joint_q = {shoulder_roll: L 0.2, R -0.2}; every other
+#   joint 0 (decoupled_wbc/control/robot_model/supplemental_info/g1/
+#   g1_supplemental_info.py).
+# Mechanism: the SONIC "smpl" encoder (mode 2) reads smpl_joints_10frame_step1,
+#   smpl_anchor_orientation_heading_10frame_step1 and
+#   motion_joint_positions_wrists_10frame_step1
+#   (gear_sonic_deploy/policy/sonic_v1_1/observation_config.yaml). The arm
+#   SMPL joints (elbow, wrist, hand) are therefore placed along the G1 arm
+#   segment directions of that pose, computed by FK on the G1 URDF in the
+#   pelvis frame (x forward, y left, z up — same axes as smpl_joints_local),
+#   using the operator's own bone lengths; wrist joint_pos are set to the pose.
+# Blend duration default 1.0 s = run_vla_inference.py initial_pose_blend_duration.
+# Env: SONIC_INIT_POSE=off disables; SONIC_INIT_POSE_HOLD_S, SONIC_INIT_POSE_BLEND_S.
+# ---------------------------------------------------------------------------
+INIT_POSE_NAME = os.environ.get("SONIC_INIT_POSE", "decoupled_wbc_low")
+INIT_POSE_HOLD_S = float(os.environ.get("SONIC_INIT_POSE_HOLD_S", "1.0"))
+INIT_POSE_BLEND_S = float(os.environ.get("SONIC_INIT_POSE_BLEND_S", "1.0"))
+INIT_POSE_JOINTS = {
+    "decoupled_wbc_low": {"left_shoulder_roll_joint": 0.2, "right_shoulder_roll_joint": -0.2},
+}
+# SMPL joint indices (smpl_joints_local, 24 joints) and G1 links per arm.
+_INIT_POSE_ARMS = (
+    # shoulder, elbow, wrist, hand | G1 shoulder, elbow, wrist, palm links
+    (16, 18, 20, 22, "left_shoulder_roll_link", "left_elbow_link", "left_wrist_roll_link", "left_hand_palm_link"),
+    (17, 19, 21, 23, "right_shoulder_roll_link", "right_elbow_link", "right_wrist_roll_link", "right_hand_palm_link"),
+)
+# joint_pos indices used by this file for the wrists (IsaacLab order, see run_once).
+_INIT_POSE_WRIST_IDX = {
+    "left_wrist_roll_joint": 23, "left_wrist_pitch_joint": 25, "left_wrist_yaw_joint": 27,
+    "right_wrist_roll_joint": 24, "right_wrist_pitch_joint": 26, "right_wrist_yaw_joint": 28,
+}
+
+
+def _urdf_link_positions(urdf_path: str, q: dict, links) -> dict:
+    """Pelvis-frame link origins by plain URDF forward kinematics."""
+    import xml.etree.ElementTree as ET
+
+    joints = {}
+    for j in ET.parse(urdf_path).getroot().findall("joint"):
+        origin = j.find("origin")
+        xyz = np.array([float(v) for v in (origin.get("xyz", "0 0 0") if origin is not None else "0 0 0").split()])
+        rpy = [float(v) for v in (origin.get("rpy", "0 0 0") if origin is not None else "0 0 0").split()]
+        axis_el = j.find("axis")
+        axis = np.array([float(v) for v in axis_el.get("xyz").split()]) if axis_el is not None else np.zeros(3)
+        joints[j.find("child").get("link")] = (j.get("name"), j.find("parent").get("link"), xyz,
+                                               sRot.from_euler("xyz", rpy).as_matrix(), axis, j.get("type"))
+    out = {}
+    for link in links:
+        chain, cur = [], link
+        while cur in joints:
+            chain.append(joints[cur])
+            cur = joints[cur][1]
+        T = np.eye(4)
+        for name, _, xyz, rot, axis, jtype in reversed(chain):
+            A = np.eye(4)
+            A[:3, :3] = rot
+            A[:3, 3] = xyz
+            if jtype in ("revolute", "continuous"):
+                B = np.eye(4)
+                B[:3, :3] = sRot.from_rotvec(axis * q.get(name, 0.0)).as_matrix()
+                A = A @ B
+            T = T @ A
+        out[link] = T[:3, 3]
+    return out
+
+
+def _init_pose_directions(pose_name: str):
+    """Unit arm-segment directions [(upper, fore, hand) per arm] for the pose."""
+    import gear_sonic
+
+    urdf = os.path.join(os.path.dirname(gear_sonic.__file__),
+                        "data/robot_model/model_data/g1/g1_29dof_with_hand.urdf")
+    q = INIT_POSE_JOINTS[pose_name]
+    links = [l for arm in _INIT_POSE_ARMS for l in arm[4:]]
+    p = _urdf_link_positions(urdf, q, links)
+    unit = lambda v: v / np.linalg.norm(v)
+    dirs = []
+    for arm in _INIT_POSE_ARMS:
+        sh, el, wr, palm = (p[l] for l in arm[4:])
+        dirs.append((unit(el - sh), unit(wr - el), unit(palm - wr)))
+    return urdf, dirs
+
+
 class PoseStreamer:
     """Encapsulates the pose streaming loop state and logic."""
 
@@ -1320,14 +1423,82 @@ class PoseStreamer:
         self.buffer_cleared = (
             True  # Start with buffer cleared - wait for full buffer before first send
         )
+        self._isaac_tracking = isinstance(reader, _ISAAC_TELEOP_READERS)
+        self._calibrate_first_body = False
         self.yaw_accumulator = YawAccumulator()
+        self.manipulation = False
+        self.thumb0 = [0.0, 0.0]  # left, right [rad]
+        self._thumb0_log_time = 0.0
+        self._thumb0_moving = False
+        # POSE-mode initial pose (see INIT_POSE_* above); frame counter is None when inactive.
+        self._init_pose_frame = None
+        self._init_pose_dirs = None
+        if INIT_POSE_NAME.lower() != "off":
+            if INIT_POSE_NAME not in INIT_POSE_JOINTS:
+                raise ValueError(f"SONIC_INIT_POSE={INIT_POSE_NAME!r}; choose off or one of {list(INIT_POSE_JOINTS)}")
+            urdf, self._init_pose_dirs = _init_pose_directions(INIT_POSE_NAME)
+            print(f"[{log_prefix}] Initial pose: {INIT_POSE_NAME} {INIT_POSE_JOINTS[INIT_POSE_NAME]} "
+                  f"(hold {INIT_POSE_HOLD_S:.1f} s, blend {INIT_POSE_BLEND_S:.1f} s, FK {urdf})", flush=True)
+
+    def set_manipulation(self, enabled: bool):
+        """Enter/leave MANIPULATION; thumb_0 restarts from the POSE value (0)."""
+        self.manipulation = bool(enabled)
+        self.thumb0 = [0.0, 0.0]
+        print(f"[MANIPULATION] {'ON' if self.manipulation else 'OFF'} "
+              f"(left stick y -> both thumb_0 (mirror), right stick click = clutch on/off, middle held closed, "
+              f"yaw frozen)", flush=True)
 
     def reset_yaw(self):
         """Called when entering pose mode. Resets yaw only.
-        Calibration is triggered separately by the operator (A+B+X+Y → calibrate_now)."""
+        Calibration is triggered separately when the manager starts Teleop."""
         self.yaw_accumulator.reset()
 
     def on_mode_exit(self):
+        self._init_pose_frame = None
+        self._clear_pose_buffer()
+        self._calibrate_first_body = False
+        self.step = 0
+
+    def begin_gui_play(self):
+        self.reader.discard_body_samples()
+        self._clear_pose_buffer()
+        self._calibrate_first_body = True
+        if self._init_pose_dirs is not None:
+            self._init_pose_frame = 0
+
+    def _apply_init_pose(self, smpl_joints: np.ndarray, joint_pos: np.ndarray):
+        """Hold the initial arm pose, then blend linearly to the operator's arms."""
+        if self._init_pose_frame is None:
+            return smpl_joints, joint_pos
+        fps = max(1, self.target_fps)
+        hold_n = int(round(INIT_POSE_HOLD_S * fps))
+        blend_n = int(round(INIT_POSE_BLEND_S * fps))
+        k = self._init_pose_frame
+        if k == 0:
+            print(f"[{self.log_prefix}] 초기자세 유지 {INIT_POSE_HOLD_S:.1f}초 -> 착용자 자세로 {INIT_POSE_BLEND_S:.1f}초 전환",
+                  flush=True)
+        w = 1.0 if k < hold_n else (max(0.0, 1.0 - (k - hold_n + 1) / blend_n) if blend_n > 0 else 0.0)
+        self._init_pose_frame = k + 1
+        if w <= 0.0:
+            self._init_pose_frame = None
+            print(f"[{self.log_prefix}] 초기자세 전환 완료: 착용자 자세 추종", flush=True)
+            return smpl_joints, joint_pos
+        ref = np.array(smpl_joints, dtype=np.float32, copy=True)
+        for (sh, el, wr, hd, *_), (d_up, d_fore, d_hand) in zip(_INIT_POSE_ARMS, self._init_pose_dirs):
+            l_up = np.linalg.norm(smpl_joints[el] - smpl_joints[sh])
+            l_fore = np.linalg.norm(smpl_joints[wr] - smpl_joints[el])
+            l_hand = np.linalg.norm(smpl_joints[hd] - smpl_joints[wr])
+            ref[el] = ref[sh] + l_up * d_up
+            ref[wr] = ref[el] + l_fore * d_fore
+            ref[hd] = ref[wr] + l_hand * d_hand
+        out_joints = (w * ref + (1.0 - w) * smpl_joints).astype(np.float32)
+        out_pos = np.array(joint_pos, dtype=np.float64, copy=True)
+        pose_q = INIT_POSE_JOINTS[INIT_POSE_NAME]
+        for name, idx in _INIT_POSE_WRIST_IDX.items():
+            out_pos[idx] = w * pose_q.get(name, 0.0) + (1.0 - w) * out_pos[idx]
+        return out_joints, out_pos
+
+    def _clear_pose_buffer(self):
         self.frame_buffer.clear()
         self.prev_stamp_ns = None
         self.prev_smpl_pose_np = None
@@ -1335,15 +1506,28 @@ class PoseStreamer:
         self.prev_body_quat_np = None
         self.next_target_ns = None
         self.buffer_cleared = True
-        self.step = 0
 
     def run_once(self):
         """Execute one iteration of the pose streaming loop."""
         sample = self.reader.get_latest()
 
         if sample is None:
+            if self._isaac_tracking and self.prev_stamp_ns is not None:
+                self._clear_pose_buffer()
             time.sleep(0.005)
             return
+
+        curr_stamp_ns = int(sample.get("timestamp_ns", 0))
+        if self._isaac_tracking and self.prev_stamp_ns is not None:
+            gap_ns = curr_stamp_ns - self.prev_stamp_ns
+            if gap_ns <= 0:
+                return
+            if gap_ns > input_readers.IsaacTeleopReader.MAX_BODY_FRAME_AGE_NS:
+                self._clear_pose_buffer()
+
+        if self._calibrate_first_body:
+            self.three_point.calibrate_now(sample["body_poses_np"])
+            self._calibrate_first_body = False
 
         latest_data = compute_from_body_poses(
             self.parent_indices, self.device, sample["body_poses_np"]
@@ -1374,6 +1558,35 @@ class PoseStreamer:
             right_trigger,
             right_grip,
         )
+        if self.manipulation:
+            lx, ly, rx, ry = get_controller_axes(self.reader)
+            moving = False
+            if abs(ly) >= JOYSTICK_DEADZONE:
+                moving = True
+                value = float(np.clip(self.thumb0[0] - THUMB0_RATE * ly * self.frame_time,
+                                      -THUMB0_LIMIT, THUMB0_LIMIT))
+                self.thumb0 = [value, value]  # both hands, mirror-symmetric
+            # Log every thumb_0 target change with the stick y that caused it (<= 4 lines/s),
+            # and one line when both sticks return inside the deadzone (target now held).
+            now = time.monotonic()
+            if moving and now - self._thumb0_log_time >= 0.25:
+                self._thumb0_log_time = now
+                print(f"[MANIPULATION] thumb_0 target L={self.thumb0[0]:+.3f} R={self.thumb0[1]:+.3f} rad "
+                      f"(left stick y={ly:+.2f}, deadzone {JOYSTICK_DEADZONE})", flush=True)
+            if self._thumb0_moving and not moving:
+                print(f"[MANIPULATION] thumb_0 target held L={self.thumb0[0]:+.3f} R={self.thumb0[1]:+.3f} rad",
+                      flush=True)
+            self._thumb0_moving = moving
+            left_hand_joints = np.array(left_hand_joints, dtype=np.float64, copy=True)
+            right_hand_joints = np.array(right_hand_joints, dtype=np.float64, copy=True)
+            left_hand_joints[0] = self.thumb0[0]
+            right_hand_joints[0] = self.thumb0[1]
+            # Middle finger held closed (solver middle-close pose, sim order
+            # [t0,t1,t2,i0,i1,m0,m1] -> 5,6); index/thumb bend keep the trigger.
+            for joints, solver in ((left_hand_joints, self.left_hand_ik_solver),
+                                   (right_hand_joints, self.right_hand_ik_solver)):
+                if solver is not None:
+                    joints[5:7] = solver._get_middle_close_q_desired()[5:7]
         smpl_pose_np = (
             latest_data["smpl_pose"].detach().cpu().numpy()[:, :63].reshape(-1, 21, 3)[0]
         ).astype(np.float32)
@@ -1383,7 +1596,6 @@ class PoseStreamer:
         body_quat_np = (
             latest_data["global_orient_quat"].detach().cpu().numpy()[0].astype(np.float32)
         )
-        curr_stamp_ns = int(sample.get("timestamp_ns", 0))
         step_ns = int(1e9 / max(1, self.target_fps))
         if self.prev_stamp_ns is None:
             self.prev_stamp_ns = curr_stamp_ns
@@ -1487,6 +1699,8 @@ class PoseStreamer:
         )
         ##### From @Jiefeng for directly setting the joint position ######
 
+        use_joints, joint_pos = self._apply_init_pose(use_joints, joint_pos)
+
         self.frame_buffer["smpl_pose"].append(use_pose)
         self.frame_buffer["smpl_joints"].append(use_joints)
         self.frame_buffer["body_quat_w"].append(use_body_quat)
@@ -1504,6 +1718,8 @@ class PoseStreamer:
 
         # Get joystick axes for yaw accumulation
         _, _, rx, _ = get_controller_axes(self.reader)
+        if self.manipulation:
+            rx = 0.0  # MANIPULATION: right stick reserved for the hand, keep heading
         self.yaw_accumulator.update(rx, self.frame_time)
 
         # Only send if buffer is full and we're not waiting for fresh data
@@ -1917,7 +2133,8 @@ def run_pico_manager(
     Manager: creates shared PUB socket and runs pose/planner streamers based on current mode.
     Controller input:
       A+X: Toggle between planner and pose mode
-      A+B+X+Y: Toggle policy start/stop
+      GUI Play/Stop: Policy start/stop for Isaac Teleop input
+      A+B+X+Y: Toggle policy start/stop for legacy XRT input only
     """
     reader = _init_input_source(input_source, buffer_size)
 
@@ -1975,28 +2192,131 @@ def run_pico_manager(
     #                                                        |
     #                                                   (ax)--> POSE
     #
-    #   Emergency stop from any mode: A+B+X+Y (start_combo) --> OFF
-    #   POSE_PAUSE: left_menu_button held --> POSE_PAUSE, released --> POSE
+    #   Legacy XRT stop: A+B+X+Y (start_combo) --> OFF; Isaac uses GUI Stop.
+    #   POSE_PAUSE (clutch): left_menu_button held (Isaac Teleop: right stick click toggles)
+    #     from POSE or MANIPULATION --> POSE_PAUSE, released / clicked again --> back to that mode
+    #   MANIPULATION: POSE <--(B+X)--> MANIPULATION (manager-only; deploy stays in POSE)
     #
-    print("Manager controls: A+X=toggle mode, A+B+X+Y=start/stop policy")
+    # SONIC_REAL_ROBOT=1: no Isaac simulator to arm, so use the official
+    # controller flow (A+B+X+Y start/stop, A+X mode) for Isaac Teleop input too.
+    real_robot = os.environ.get("SONIC_REAL_ROBOT", "").strip() == "1"
+    gui_control = isinstance(reader, _ISAAC_TELEOP_READERS) and not real_robot
+    record_gui = real_robot and isinstance(reader, _ISAAC_TELEOP_READERS)
+    record_play = record_reset = 0
+    next_record_status = 0.0
+    if real_robot:
+        print("[Manager] SONIC_REAL_ROBOT=1: simulator GUI Play disabled; A+B+X+Y starts/stops the policy", flush=True)
+    simulator_playback = None
+    episode_completions = None
+    if gui_control:
+        from gear_sonic.sonic_xr_pipeline.sonic_isaac.session_control import (
+            SimulatorPlaybackRelay, episode_completion_socket, poll_episode_completion, reset_session,
+        )
+        episode_completions = episode_completion_socket(context, receive=True)
+        simulator_playback = SimulatorPlaybackRelay()
+        try:
+            simulator_playback.pause()
+        except RuntimeError as exc:
+            print(f"[Manager] Simulator not ready yet; new GUI Play will be required: {exc}", flush=True)
+        print("Manager controls: GUI Play=start full-body POSE, GUI Stop=stop policy; A+X=toggle mode; "
+              f"right stick click=clutch on/off ({'on' if CLUTCH_ON_RIGHT_STICK else 'off'})")
+    else:
+        print("Manager controls: A+X=toggle mode, A+B+X+Y=start/stop policy")
     current_mode = StreamMode.OFF
     # Track which mode VR_3PT was entered from, so left_axis_click returns to it.
     # Will be either PLANNER or PLANNER_FROZEN_UPPER_BODY.
     vr3pt_parent_mode = StreamMode.PLANNER
+    # Mode the clutch (POSE_PAUSE) returns to on release: POSE or MANIPULATION.
+    pause_return_mode = StreamMode.POSE
+    # What engaged the clutch: "menu" (official left-menu hold) or "click" (right stick toggle).
+    pause_source = "click"
     prev_toggle_dc = False
     prev_toggle_da = False
+    last_gui_start_sent = float("-inf")
     try:
         prev_ax_pressed = False
         prev_by_pressed = False
+        prev_bx_pressed = False
         prev_start_combo = False
         prev_left_axis_click = False
+        prev_right_axis_click = False
         while True:
+            frame_started = time.monotonic()
+            if record_gui:
+                def publish_record_status():
+                    packet = f"pot_record [{record_play},{record_reset}]".encode("ascii")
+                    try:
+                        socket.send(packet, flags=zmq.NOBLOCK)
+                    except zmq.Again:
+                        pass
+
+                for event in reader.get_control_commands():
+                    if event == "start" and record_play <= record_reset:
+                        record_play = time.monotonic_ns()
+                    elif event == "reset" and record_play > record_reset:
+                        record_reset = time.monotonic_ns()
+                    else:
+                        continue
+                    publish_record_status()
+                if frame_started >= next_record_status:
+                    publish_record_status()
+                    next_record_status = frame_started + 0.2
+            gui_start = False
+            gui_stop = False
+            if gui_control:
+                completed_episode = poll_episode_completion(episode_completions)
+                commands = reader.get_control_commands()
+                if completed_episode is not None:
+                    commands = ["reset"]
+                for command in commands:
+                    if command == "start":
+                        gui_start, gui_stop = True, False
+                        simulator_playback.request_play()
+                        print("[Manager] GUI PLAY received", flush=True)
+                    elif command == "pause":
+                        gui_start, gui_stop = False, True
+                        try:
+                            simulator_playback.pause()
+                        except RuntimeError as exc:
+                            print(f"[Manager] Simulator pause failed: {exc}", flush=True)
+                        print("[Manager] GUI STOP received", flush=True)
+                    elif command == "reset":
+                        gui_start, gui_stop = False, True
+                        reset_label = {"success": "TASK SUCCESS", "failure": "TASK TIMEOUT"}.get(
+                            completed_episode, "GUI RESET")
+                        reader.discard_body_samples()
+                        try:
+                            simulator_playback.pause()
+                        except RuntimeError as exc:
+                            print(f"[Manager] Simulator pause before reset failed: {exc}", flush=True)
+                        pose_streamer.on_mode_exit()
+                        pose_streamer.reset_yaw()
+                        planner_streamer.reset_yaw()
+                        three_point.reset()
+                        last_gui_start_sent = float("-inf")
+                        # Prevent the old OFF transition from stopping the new policy.
+                        current_mode = StreamMode.OFF
+                        try:
+                            reset_session(before_ready=reader.get_control_commands)
+                            # A manual Reset may already have handled a simultaneous success.
+                            poll_episode_completion(episode_completions)
+                            print(f"[Manager] {reset_label} complete: press Play to start a fresh POSE session",
+                                  flush=True)
+                        except Exception as exc:
+                            print(f"[Manager] {reset_label} reset failed: {exc}; control remains OFF", flush=True)
+                        break
+                if gui_start:
+                    pose_streamer.begin_gui_play()
             # Poll Pico controller for buttons/axes
             a_pressed, b_pressed, x_pressed, y_pressed = get_abxy_buttons(reader)
 
             left_menu_button, _, _, left_grip_mgr, _ = get_controller_inputs(reader)
 
-            left_axis_click, _ = get_axis_clicks(reader)
+            left_axis_click, right_axis_click = get_axis_clicks(reader)
+            # Clutch: official POSE_PAUSE (left menu held); Isaac Teleop: right stick click toggles
+            # (one click engages, the next click releases).
+            clutch_click = (CLUTCH_ON_RIGHT_STICK and isinstance(reader, _ISAAC_TELEOP_READERS)
+                            and right_axis_click and not prev_right_axis_click)
 
             # Rising edge: A+X pressed together -> toggle POSE/PLANNER mode
             ax_pressed = (a_pressed) and (x_pressed)
@@ -2004,20 +2324,29 @@ def run_pico_manager(
             # Rising edge: B+Y pressed together -> toggle POSE/PLANNER_FROZEN_UPPER_BODY mode
             by_pressed = (b_pressed) and (y_pressed)
 
-            # Rising edge: A+B+X+Y pressed together -> toggle policy start/stop (planner=True)
-            start_combo = (a_pressed) and (b_pressed) and (x_pressed) and (y_pressed)
+            # Rising edge: B+X pressed together -> toggle POSE/MANIPULATION
+            # (not A+Y: Y is the simulator XR view-realign button)
+            bx_pressed = (b_pressed) and (x_pressed) and not (a_pressed or y_pressed)
+
+            # Legacy XRT start/stop; Isaac Teleop uses the GUI channel instead.
+            start_combo = not gui_control and a_pressed and b_pressed and x_pressed and y_pressed
 
             new_mode = current_mode
-            if current_mode == StreamMode.OFF:
-                if start_combo and not prev_start_combo:
-                    new_mode = StreamMode.PLANNER
-                    # Calibrate VR 3pt tracking NOW: operator should be in zero-ref pose.
-                    # Uses the current Pico SMPL frame + FK of all-zero body joints.
-                    sample = reader.get_latest()
-                    if sample is not None:
-                        three_point.calibrate_now(sample["body_poses_np"])
-                    else:
-                        print("[Manager] WARNING: No SMPL data available for calibration")
+            if gui_stop:
+                new_mode = StreamMode.OFF
+            elif gui_start and current_mode != StreamMode.OFF:
+                new_mode = StreamMode.POSE
+            elif current_mode == StreamMode.OFF:
+                if gui_start or (start_combo and not prev_start_combo):
+                    new_mode = StreamMode.POSE if gui_control else StreamMode.PLANNER
+                    if not gui_control:
+                        # XRT calibrates from its current sample. GUI Play uses
+                        # the first independently validated pose after Play.
+                        sample = reader.get_latest()
+                        if sample is not None:
+                            three_point.calibrate_now(sample["body_poses_np"])
+                        else:
+                            print("[Manager] WARNING: No SMPL data available for calibration")
 
             elif current_mode == StreamMode.PLANNER:
                 # Chain 2: POSE <--(ax)--> PLANNER <--(left_axis_click)--> VR_3PT
@@ -2035,8 +2364,22 @@ def run_pico_manager(
                     new_mode = StreamMode.PLANNER  # Enter chain 2
                 elif by_pressed and not prev_by_pressed:
                     new_mode = StreamMode.PLANNER_FROZEN_UPPER_BODY  # Enter chain 1
-                elif left_menu_button:
+                elif bx_pressed and not prev_bx_pressed:
+                    new_mode = StreamMode.MANIPULATION
+                elif clutch_click or left_menu_button:
                     new_mode = StreamMode.POSE_PAUSE
+                    pause_return_mode = StreamMode.POSE
+                    pause_source = "click" if clutch_click else "menu"
+
+            elif current_mode == StreamMode.MANIPULATION:
+                if start_combo and not prev_start_combo:
+                    new_mode = StreamMode.OFF
+                elif bx_pressed and not prev_bx_pressed:
+                    new_mode = StreamMode.POSE
+                elif clutch_click or left_menu_button:
+                    new_mode = StreamMode.POSE_PAUSE
+                    pause_return_mode = StreamMode.MANIPULATION
+                    pause_source = "click" if clutch_click else "menu"
 
             elif current_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY:
                 # Chain 1: POSE <--(by)--> FROZEN <--(left_axis_click)--> VR_3PT
@@ -2050,8 +2393,8 @@ def run_pico_manager(
             elif current_mode == StreamMode.POSE_PAUSE:
                 if start_combo and not prev_start_combo:
                     new_mode = StreamMode.OFF
-                elif not left_menu_button:
-                    new_mode = StreamMode.POSE
+                elif (clutch_click if pause_source == "click" else not left_menu_button):
+                    new_mode = pause_return_mode
 
             elif current_mode == StreamMode.PLANNER_VR_3PT:
                 # VR_3PT is reachable from both chains:
@@ -2069,15 +2412,26 @@ def run_pico_manager(
 
             # Handle mode transitions before running loop
             if new_mode != current_mode:
-                if current_mode == StreamMode.POSE:
+                # The clutch keeps the stream state (pose buffer, frame_index, thumb_0, yaw), so
+                # releasing it continues the same stream from the operator's current pose.
+                pose_like = (StreamMode.POSE, StreamMode.MANIPULATION, StreamMode.POSE_PAUSE)
+                if current_mode in pose_like and new_mode not in pose_like:
                     pose_streamer.on_mode_exit()
+                manipulation = new_mode == StreamMode.MANIPULATION or (
+                    new_mode == StreamMode.POSE_PAUSE and pause_return_mode == StreamMode.MANIPULATION)
+                if manipulation != pose_streamer.manipulation:
+                    pose_streamer.set_manipulation(manipulation)
+                if new_mode == StreamMode.POSE_PAUSE:
+                    print("[CLUTCH] 잡음: 직전 자세 유지, 자세 전송 멈춤 (오른쪽 스틱 한 번 더 클릭하면 해제)", flush=True)
+                elif current_mode == StreamMode.POSE_PAUSE:
+                    print(f"[CLUTCH] 놓음: {new_mode.name} 복귀, 착용자 현재 자세로 이어짐", flush=True)
 
                 # Track parent when entering VR_3PT
                 if new_mode == StreamMode.PLANNER_VR_3PT:
                     vr3pt_parent_mode = current_mode
                     print(f"[Manager] VR_3PT parent: {vr3pt_parent_mode.name}")
 
-                if new_mode == StreamMode.POSE:
+                if new_mode == StreamMode.POSE and current_mode not in (StreamMode.MANIPULATION, StreamMode.POSE_PAUSE):
                     pose_streamer.reset_yaw()
                 elif new_mode == StreamMode.PLANNER and current_mode != StreamMode.PLANNER_VR_3PT:
                     # Only reset yaw when freshly entering PLANNER from POSE,
@@ -2097,7 +2451,7 @@ def run_pico_manager(
                     planner_streamer.recalibrate_for_vr3pt()
 
             # Run one iteration of the new mode
-            if new_mode == StreamMode.POSE:
+            if new_mode in (StreamMode.POSE, StreamMode.MANIPULATION):
                 pose_streamer.run_once()
             elif (
                 new_mode == StreamMode.PLANNER
@@ -2106,22 +2460,52 @@ def run_pico_manager(
             ):
                 planner_streamer.run_once(new_mode)
 
+            # Only acknowledge a new GUI Play to the simulator after a fresh
+            # reference packet. Replayed C++ start messages cannot arm physics.
+            pose_waiting = new_mode in (StreamMode.POSE, StreamMode.POSE_PAUSE, StreamMode.MANIPULATION) and pose_streamer.buffer_cleared
+            if gui_control and new_mode != StreamMode.OFF and not pose_waiting:
+                try:
+                    if not simulator_playback.arm_when_ready(True):
+                        new_mode = StreamMode.OFF
+                except RuntimeError as exc:
+                    print(f"[Manager] GUI Play not acknowledged; remaining OFF: {exc}", flush=True)
+                    pose_streamer.on_mode_exit()
+                    new_mode = StreamMode.OFF
+
             # Make sure to send command messages after loop iteration to ensure data arrives before mode switch
             if new_mode != current_mode:
                 if new_mode == StreamMode.OFF:
                     socket.send(build_command_message(start=False, stop=True, planner=True))
-                    exit()
+                    if not gui_control:
+                        exit()
                 elif (
                     new_mode == StreamMode.PLANNER
                     or new_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY
                     or new_mode == StreamMode.PLANNER_VR_3PT
                 ):
                     socket.send(build_command_message(start=True, stop=False, planner=True))
+                elif new_mode == StreamMode.MANIPULATION or (
+                    new_mode == StreamMode.POSE and current_mode == StreamMode.MANIPULATION
+                ):
+                    pass  # manager-only sub-mode: deploy keeps streamed POSE, no start/reset
                 elif new_mode == StreamMode.POSE:
-                    socket.send(build_command_message(start=True, stop=False, planner=False))
+                    if not gui_control or not pose_streamer.buffer_cleared:
+                        socket.send(build_command_message(start=True, stop=False, planner=False))
+                    else:
+                        print("[Manager] WAIT_POSE: collecting fresh full-body frames before policy start", flush=True)
 
                 print(f"[Manager] StreamMode switch: {current_mode.name} -> {new_mode.name}")
                 current_mode = new_mode
+
+            # PUB/SUB has no persistence. Retain Play when deploy joins later.
+            pose_waiting = current_mode in (StreamMode.POSE, StreamMode.POSE_PAUSE, StreamMode.MANIPULATION) and pose_streamer.buffer_cleared
+            if gui_control and current_mode != StreamMode.OFF and not pose_waiting:
+                now = time.monotonic()
+                if now - last_gui_start_sent >= 0.5:
+                    socket.send(build_command_message(
+                        start=True, stop=False,
+                        planner=current_mode not in (StreamMode.POSE, StreamMode.POSE_PAUSE, StreamMode.MANIPULATION)))
+                    last_gui_start_sent = now
 
             # Mode-independent: send manager_state for data exporter
             toggle_dc_tmp = bool(a_pressed) and left_grip_mgr > 0.5
@@ -2133,7 +2517,11 @@ def run_pico_manager(
             socket.send(
                 pack_pose_message(
                     {
-                        "stream_mode": np.array([current_mode.value], dtype=np.int32),
+                        # run_data_exporter records SMPL only for stream_mode 1/4: report
+                        # MANIPULATION as POSE so recorded episodes keep the body reference.
+                        "stream_mode": np.array([
+                            StreamMode.POSE.value if current_mode == StreamMode.MANIPULATION
+                            else current_mode.value], dtype=np.int32),
                         "toggle_data_collection": np.array([toggle_dc], dtype=bool),
                         "toggle_data_abort": np.array([toggle_da], dtype=bool),
                     },
@@ -2143,15 +2531,29 @@ def run_pico_manager(
 
             prev_ax_pressed = ax_pressed
             prev_by_pressed = by_pressed
+            prev_bx_pressed = bx_pressed
             prev_start_combo = start_combo
             prev_left_axis_click = left_axis_click
+            prev_right_axis_click = right_axis_click
+            if gui_control:
+                # Also pace OFF / stale input, where neither streamer sleeps.
+                remaining = 1.0 / max(1, target_fps) - (time.monotonic() - frame_started)
+                if remaining > 0:
+                    time.sleep(remaining)
 
     except KeyboardInterrupt:
         print("\nStopping manager...")
     finally:
+        if simulator_playback is not None:
+            try:
+                simulator_playback.pause()
+            except RuntimeError as exc:
+                print(f"[Manager] Simulator pause during shutdown failed: {exc}", flush=True)
         # Cleanup resources
         reader.stop()
         three_point.close()
+        if episode_completions is not None:
+            episode_completions.close()
         socket.close()
         context.term()
         print("[Manager] Shutdown complete")

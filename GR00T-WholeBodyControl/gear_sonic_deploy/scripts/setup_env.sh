@@ -29,6 +29,16 @@ ONNX_RUNTIME_PATHS=(
     "/opt/intel/openvino/runtime/3rdparty/onnx_runtime"
 )
 
+## ONNX runtime 찾기
+## ONNX runtime은 무엇인가
+## SONIC 정책의 신경망 모델이 .onnx 파일로 저장돼 있음
+## ONNX Runtime 그 파일을 읽어서 실제 계산을 수행하는 프로그램 라이브러리
+
+## 시뮬레이션 OR Teleoperation OR Realtime 에서 받아온 로봇 상태를 입력하면
+## ONNX Runtime이 모델 계산을 실행에 출력
+## C++ SONIC 프로그램을 빌드하고 실행할 때 그 라이브러리가 필요하기 때문
+
+
 ONNX_FOUND=false
 for path in "${ONNX_RUNTIME_PATHS[@]}"; do
     if [ -d "$path" ]; then
@@ -134,8 +144,12 @@ for install_path in "${ROS2_INSTALL_PATHS[@]}"; do
     
     for distro in "${ROS2_DISTROS[@]}"; do
         ros2_setup_file="$install_path/$distro/setup.bash"
+
+        ## ROS2가 설치돼있으면 그 환경을 불러오고, ROS 2의 메시지 통신에 Fast DDS를 쓰도록 설정하자는 뜻
         if [ -f "$ros2_setup_file" ]; then
             source "$ros2_setup_file"
+
+            ## ROS2 통신에 사용할 DDS 구현을 ["rmw_fastrtps_cpp"]로 지정함
             export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
             # Remove problematic system library path that conflicts with system GLIBC
             export LD_LIBRARY_PATH=$(echo $LD_LIBRARY_PATH | tr ':' '\n' | grep -v "$SYSTEM_LIB_DIR" | tr '\n' ':' | sed 's/:$//')

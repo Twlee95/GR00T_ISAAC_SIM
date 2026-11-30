@@ -1,0 +1,93 @@
+# Build the GA stack independently; the old image and container remain available.
+FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG ISAACLAB_REF=v3.0.0
+ARG ISAACLAB_COMMIT=e3f7d9ff1f5d7f8280de3ece9000b7117f66bcf4
+ARG ISAAC_TELEOP_VERSION=1.4.145
+ARG TENSORRT_VERSION=10.13.3.9-1+cuda12.9
+ARG ONNXRUNTIME_VERSION=1.16.3
+ENV DEBIAN_FRONTEND=noninteractive ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES \
+    ISAACLAB_PATH=/opt/IsaacLab \
+    VIRTUAL_ENV=/opt/venv \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON=/usr/bin/python3.12 \
+    UV_PYTHON_PREFERENCE=only-system \
+    UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=10 \
+    CYCLONEDDS_HOME=/opt/sonic-isaac-deps/cyclonedds-unitree \
+    MUJOCO_GL=disable
+ENV LD_LIBRARY_PATH=/opt/sonic-isaac-deps/cyclonedds-unitree/lib:/opt/onnxruntime/lib:/usr/local/cuda-12.8/lib64:${LD_LIBRARY_PATH}
+ENV TensorRT_ROOT=/usr CUDAToolkit_ROOT=/usr/local/cuda-12.8 onnxruntime_ROOT=/opt/onnxruntime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 python3.12-venv python3.12-dev \
+    ca-certificates git git-lfs wget curl just clang build-essential cmake pkg-config \
+    libyaml-cpp-dev libeigen3-dev libmsgpack-dev libzmq3-dev cppzmq-dev \
+    nlohmann-json3-dev libgtest-dev zlib1g-dev libssl-dev \
+    libgl1 libglu1-mesa libegl1 libglib2.0-0 libxrandr2 libxinerama1 libxcursor1 libxi6 libvulkan1 libxt6 \
+    cuda-nvcc-12-8 cuda-cudart-dev-12-8 \
+    libnvinfer10=${TENSORRT_VERSION} libnvinfer-dev=${TENSORRT_VERSION} \
+    libnvinfer-headers-dev=${TENSORRT_VERSION} libnvinfer-headers-plugin-dev=${TENSORRT_VERSION} \
+    libnvinfer-plugin10=${TENSORRT_VERSION} libnvinfer-plugin-dev=${TENSORRT_VERSION} \
+    libnvinfer-lean10=${TENSORRT_VERSION} libnvinfer-lean-dev=${TENSORRT_VERSION} \
+    libnvinfer-dispatch10=${TENSORRT_VERSION} libnvinfer-dispatch-dev=${TENSORRT_VERSION} \
+    libnvinfer-vc-plugin10=${TENSORRT_VERSION} libnvinfer-vc-plugin-dev=${TENSORRT_VERSION} \
+    libnvonnxparsers10=${TENSORRT_VERSION} libnvonnxparsers-dev=${TENSORRT_VERSION} \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl --fail --location --retry 3 \
+      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz" \
+      --output /tmp/onnxruntime.tgz \
+ && tar -xzf /tmp/onnxruntime.tgz -C /opt \
+ && mv "/opt/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}" /opt/onnxruntime \
+ && rm /tmp/onnxruntime.tgz
+COPY --from=wbc gear_sonic_deploy/thirdparty/unitree_sdk2/thirdparty/include/ /opt/sonic-isaac-deps/cyclonedds-unitree/include/
+COPY --from=wbc gear_sonic_deploy/thirdparty/unitree_sdk2/thirdparty/lib/x86_64/ /opt/sonic-isaac-deps/cyclonedds-unitree/lib/
+RUN mkdir -p /opt/sonic-isaac-deps/cyclonedds-unitree/bin \
+ && python3.12 -m venv /opt/venv
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/venv/bin/python -m pip install --upgrade pip uv==0.12.9
+RUN GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "${ISAACLAB_REF}" \
+      https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_PATH}" \
+ && test "$(git -C "${ISAACLAB_PATH}" rev-parse HEAD)" = "${ISAACLAB_COMMIT}"
+
+ENV PATH=/opt/venv/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /opt/IsaacLab
+# Install the release's locked dependencies, including its Teleop 1.4.145 pin.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --inexact --extra isaacsim --extra teleop --extra mimic \
+      --extra rsl-rl
+
+COPY ga-overrides.txt /opt/isaac-ga-overrides.txt
+COPY --from=wbc external_dependencies/unitree_sdk2_python/ /opt/unitree_sdk2_python/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python \
+      --overrides /opt/isaac-ga-overrides.txt \
+      "isaacteleop[cloudxr,retargeters,ui]==${ISAAC_TELEOP_VERSION}" \
+      addict easydict einx hydra-core loguru pyzmq pyquaternion \
+      vector-quantize-pytorch accelerate datasets dill pandas joblib msgpack \
+      cyclonedds==0.10.2 \
+ && uv pip install --python /opt/venv/bin/python --no-deps --editable \
+      /opt/unitree_sdk2_python
+
+RUN python3 -c 'from isaaclab.cli.commands.install import _repoint_prebundle_packages; _repoint_prebundle_packages()' \
+ && bash /opt/IsaacLab/docker/scripts/install_carb_env_shim.sh /opt/venv/lib/python3.12/site-packages/isaacsim
+# The upstream NumPy override bypasses Numba/Boost's upper bounds; extra SONIC
+# dependencies can also drift HF Hub beyond Transformers' supported major.
+# Reconcile these runtime imports without re-resolving the GA GPU stack.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv --no-config pip install --python /opt/venv/bin/python --no-deps \
+      numpy==2.3.1 huggingface-hub==1.16.1 datasets==5.0.1 click==8.3.3 idna==3.10 \
+ && uv --no-config pip uninstall --python /opt/venv/bin/python httpx2 httpcore2 onnxruntime \
+ && uv --no-config pip install --python /opt/venv/bin/python --no-deps onnxruntime-gpu==1.26.0
+COPY verify-ga.py /usr/local/lib/verify-isaac-ga.py
+RUN python3 /usr/local/lib/verify-isaac-ga.py
+COPY check-sonic-deps.sh /usr/local/bin/check-sonic-deps
+RUN chmod +x /usr/local/bin/check-sonic-deps && check-sonic-deps
+LABEL org.opencontainers.image.version="6.2.0-ga" \
+      local.isaaclab.ref="v3.0.0" \
+      local.isaaclab.commit="e3f7d9ff1f5d7f8280de3ece9000b7117f66bcf4" \
+      local.isaacteleop.version="1.4.145"
+# Use the verified build environment without implicitly re-resolving on launch.
+ENV UV_PYTHON=/opt/venv/bin/python UV_NO_SYNC=1
+CMD ["bash"]

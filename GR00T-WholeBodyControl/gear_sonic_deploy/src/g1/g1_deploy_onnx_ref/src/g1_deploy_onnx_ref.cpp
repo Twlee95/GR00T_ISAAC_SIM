@@ -46,6 +46,7 @@
  *   --policy-fp16         | Use FP16 for policy TensorRT engine
  */
 #include <cmath>
+#include <cerrno>
 #include <cuda_runtime_api.h>
 #include <memory>
 #include <mutex>
@@ -97,6 +98,11 @@
 
 // Utility classes
 #include "../include/utils.hpp"
+#include "../include/sim_lockstep.hpp"
+#include "../include/sim_async_startup.hpp"
+#include "../include/sim_smpl_ready.hpp"
+#include "../include/motor_gain_scale.hpp"
+#include "../include/sim_policy_io_trace.hpp"
 
 // Robot parameters
 #include "../include/robot_parameters.hpp"
@@ -164,6 +170,8 @@ using namespace unitree_hg::msg::dds_;
  */
 class G1Deploy {
   private:
+    std::array<float, 29> motor_kps_ = kps;
+    std::array<float, 29> motor_kds_ = kds;
     /// State machine for the control loop lifecycle.
     enum class ProgramState { INIT, WAIT_FOR_CONTROL, CONTROL };
     
@@ -248,6 +256,30 @@ class G1Deploy {
     // =========================================================================
     // Flag to disable CRC checking for MuJoCo simulation
     bool disable_crc_check_ = false;
+    // Explicit loopback-only simulator mode. Physical-robot/default timing is unchanged.
+    bool sim_lockstep_ = false;
+    bool sim_async_startup_ = false;
+    bool sim_async_inference_logged_ = false;  // Control-thread only.
+    bool sim_smpl_ready_reported_ = false;  // Control-thread only.
+    sonic_sim::StepGate sim_step_gate_;
+    TimestampedData<LowState_> sim_requested_state_;
+    MotorCommand sim_pending_motor_command_;
+    struct SimCommand {
+      MotorCommand motor;
+      uint64_t sequence = 0;  // SON1 state sequence or SON2 inference timestamp.
+      bool trace_sample = false;
+    };
+    // Command and acknowledgement must be published from ONE immutable snapshot.
+    DataBuffer<SimCommand> sim_command_buffer_;
+    bool sim_io_trace_sample_ = false;  // Control-thread only.
+    nlohmann::json sim_io_trace_iteration_;
+    uint64_t sim_io_last_written_sequence_ = 0;  // Command-writer thread only.
+
+    static nlohmann::json TraceMotorCommand(const MotorCommand& command) {
+      return {{"order", "unitree_motor_index"}, {"q", command.q_target},
+              {"dq", command.dq_target}, {"kp", command.kp},
+              {"kd", command.kd}, {"tau", command.tau_ff}};
+    }
     
     bool reinitialize_heading_ = true;
     bool report_temperature_ = false;
@@ -330,6 +362,7 @@ class G1Deploy {
     
     // Independent logging counter (not affected by planner buffer cleaning)
     int logging_counter_ = 0;
+    std::array<int64_t, 3> recording_dds_ns_{};
     TimestampedData<LowState_> used_low_state_data_;
     TimestampedData<IMUState_> used_imu_torso_data_;
 
@@ -937,6 +970,14 @@ class G1Deploy {
         }
         
         const auto motion_smpl_joints = current_motion_->SmplJoints(target_frame);
+        if (sim_io_trace_sample_) {
+          sim_io_trace_iteration_["smpl_reference_reads"].push_back({
+              {"field", "smpl_joints"}, {"motion_frame", target_frame},
+              {"output_offset", offset}, {"window_slot", frame_idx},
+              {"selected_joint_indices", smpl_indexes},
+              {"encoder_mode_at_read", current_motion_->GetEncodeMode()},
+              {"values", std::vector<MotionSequence::Point>(motion_smpl_joints, motion_smpl_joints + num_smpl_joints)}});
+        }
 
         // If indexes are empty, gather all SMPL joints (all x, y, z coordinates)
         if (smpl_indexes.empty()) {
@@ -997,6 +1038,14 @@ class G1Deploy {
         }
         
         const auto motion_smpl_poses = current_motion_->SmplPoses(target_frame);
+        if (sim_io_trace_sample_) {
+          sim_io_trace_iteration_["smpl_reference_reads"].push_back({
+              {"field", "smpl_pose"}, {"motion_frame", target_frame},
+              {"output_offset", offset}, {"window_slot", frame_idx},
+              {"selected_pose_indices", pose_indexes},
+              {"encoder_mode_at_read", current_motion_->GetEncodeMode()},
+              {"values", std::vector<MotionSequence::Point>(motion_smpl_poses, motion_smpl_poses + num_smpl_poses)}});
+        }
 
         // If indexes are empty, gather all SMPL poses (all x, y, z coordinates)
         if (pose_indexes.empty()) {
@@ -1659,6 +1708,12 @@ class G1Deploy {
         return false;
       }
 
+      if (sim_io_trace_sample_) {
+        const auto& input = encoder_engine_->GetInputBuffer();
+        sim_io_trace_iteration_["encoder_input_f32"] = std::vector<float>(input.begin(), input.end());
+        sim_io_trace_iteration_["encoder_infer_start_monotonic_ns"] = sonic_sim::PolicyIoTrace::MonotonicNs();
+        sim_io_trace_iteration_["encoder_mode_used"] = current_motion_->GetEncodeMode();
+      }
       // Run encoder inference (handles CPU→GPU transfer, inference, GPU→CPU transfer)
       if (!encoder_engine_->Encode()) {
         std::cerr << "✗ Error: Encoder inference failed" << std::endl;
@@ -1668,6 +1723,9 @@ class G1Deploy {
       // Access encoded tokens from encoder's internal buffer (already populated by Encode)
       auto& token_buffer = encoder_engine_->GetTokenBuffer();
       const size_t token_dim = encoder_engine_->GetTokenDimension();
+      if (sim_io_trace_sample_) {
+        sim_io_trace_iteration_["encoder_output_f32"] = std::vector<float>(token_buffer.begin(), token_buffer.end());
+      }
       
       // Validate token dimension matches expected size
       if (token_dim != token_state_data_.size()) {
@@ -2019,10 +2077,12 @@ class G1Deploy {
           modes_to_try.push_back(current_motion_->GetEncodeMode());
         }
         
-        // Add all other modes as fallbacks
-        for (const auto& mode_config : encoder_config_.encoder_modes) {
-          if (mode_config.mode_id != current_motion_->GetEncodeMode()) {
-            modes_to_try.push_back(mode_config.mode_id);
+        if (!sim_async_startup_) {
+          // Add all other modes as fallbacks for legacy deployments.
+          for (const auto& mode_config : encoder_config_.encoder_modes) {
+            if (mode_config.mode_id != current_motion_->GetEncodeMode()) {
+              modes_to_try.push_back(mode_config.mode_id);
+            }
           }
         }
       }
@@ -2156,7 +2216,11 @@ class G1Deploy {
       std::string zmq_out_topic = "g1_debug",
       bool enable_motion_recording = false,
       std::array<double, 3> initial_compliance = {0.05, 0.05, 0.0},
-      double initial_max_close_ratio = 1.0)
+      double initial_max_close_ratio = 1.0,
+      bool sim_lockstep = false,
+      std::array<float, 29> motor_kps = kps,
+      std::array<float, 29> motor_kds = kds,
+      bool sim_async_startup = false)
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2167,6 +2231,8 @@ class G1Deploy {
         mode_pr_(Mode::PR),
         mode_machine_(0),
         disable_crc_check_(disable_crc_check),
+        sim_lockstep_(sim_lockstep),
+        sim_async_startup_(sim_async_startup),
         program_state_(ProgramState::INIT),
         last_action {0.0},
         last_left_hand_action {0.0},
@@ -2178,6 +2244,18 @@ class G1Deploy {
         model_path(model_file_path),
         planner_path(planner_file_path) {
       
+      // Reject accidental real-network use before any DDS channels are created.
+      sonic_sim::ValidateOptions(sim_lockstep_, networkInterface, disable_crc_check_);
+      sonic_sim::ValidateAsyncOptions(sim_async_startup_, sim_lockstep_, networkInterface, disable_crc_check_, input_type);
+      motor_kps_ = motor_kps;
+      motor_kds_ = motor_kds;
+      sonic_sim::PolicyIoTrace::Instance().Configure(sim_lockstep_, networkInterface, disable_crc_check_);
+      if (sim_lockstep_) {
+        std::cout << "[SIM-LOCKSTEP] enabled protocol=SON1 control_hz=50 interface=lo" << std::endl;
+      } else if (sim_async_startup_) {
+        std::cout << "[SIM-ASYNC] enabled protocol=SON2 control_hz=50 interface=lo" << std::endl;
+      }
+
       // Initialize ChannelFactory
       ChannelFactory::Instance()->Init(0, networkInterface);
 
@@ -2459,8 +2537,10 @@ class G1Deploy {
       try {
         std::string resolved_logs_dir = logs_dir;
         // dt is control_dt_; pass complete robot_config to constructor
+        // Incomplete observation history repeats the oldest real sample instead of
+        // zero entries (zero quaternion / zero joints) on the first inferences after Play.
         state_logger_ = std::make_unique<StateLogger>(resolved_logs_dir, 10000, G1_NUM_MOTOR, G1_NUM_MOTOR, 
-                                                       control_dt_, enable_csv_logs, robot_config);
+                                                       control_dt_, enable_csv_logs, robot_config, true);
       } catch (const std::exception& e) {
         std::cerr << "[ERROR] Failed to initialize state logger: " << e.what() << std::endl;
         std::cerr << "State logger is required for operation. Exiting..." << std::endl;
@@ -2683,7 +2763,14 @@ class G1Deploy {
       dds_low_command.mode_pr() = static_cast<uint8_t>(mode_pr_);
       dds_low_command.mode_machine() = mode_machine_;
 
-      const std::shared_ptr<const MotorCommand> mc = motor_command_buffer_.GetDataWithTime().data;
+      const auto sim_command = (sim_lockstep_ || sim_async_startup_) ? sim_command_buffer_.GetDataWithTime().data : nullptr;
+      const std::shared_ptr<const MotorCommand> ordinary_command = motor_command_buffer_.GetDataWithTime().data;
+      const MotorCommand* mc = sim_command ? &sim_command->motor : ordinary_command.get();
+      if (sim_async_startup_) {
+        dds_low_command.reserve() = sonic_sim::AsyncInferenceReserve(sim_command ? sim_command->sequence : 0);
+      } else if (sim_command) {
+        dds_low_command.reserve() = sonic_sim::Acknowledge(sim_command->sequence);
+      }
       if (mc) {
         for (size_t i = 0; i < G1_NUM_MOTOR; i++) {
           dds_low_command.motor_cmd().at(i).mode() = 1; // 1:Enable, 0:Disable
@@ -2695,7 +2782,21 @@ class G1Deploy {
         }
 
         dds_low_command.crc() = Crc32Core((uint32_t*)&dds_low_command, (sizeof(dds_low_command) >> 2) - 1);
-        lowcmd_publisher_->Write(dds_low_command);
+        const bool published = lowcmd_publisher_->Write(dds_low_command);
+        if (sim_command && sim_command->trace_sample &&
+            sim_command->sequence != sim_io_last_written_sequence_) {
+          sim_io_last_written_sequence_ = sim_command->sequence;
+          // This is the exact serialized DDS message handed to Write(), not
+          // evidence of simulator reception (that is logged by the bridge).
+          auto body = TraceMotorCommand(sim_command->motor);
+          body["mode"] = std::vector<int>(G1_NUM_MOTOR, 1);
+          sonic_sim::PolicyIoTrace::Instance().Write({
+              {"stage", "dds_lowcmd_write"},
+              {"request_sequence", sim_command->sequence},
+              {"write_returned_success", published}, {"reserve", dds_low_command.reserve()},
+              {"mode_pr", dds_low_command.mode_pr()}, {"mode_machine", dds_low_command.mode_machine()},
+              {"crc", dds_low_command.crc()}, {"body_motor", std::move(body)}});
+        }
       }
 
       // Publish Dex3 hand commands at the same publish cadence
@@ -2725,6 +2826,7 @@ class G1Deploy {
 
     /// Write a zero-torque, damping-only motor command (safe shutdown pose).
     void CreateDampingCommand() {
+      if (sim_lockstep_ || sim_async_startup_) sim_command_buffer_.Clear();
       MotorCommand motor_command_tmp;
       const std::shared_ptr<const LowState_> ls = low_state_buffer_.GetDataWithTime().data;
 
@@ -2757,8 +2859,8 @@ class G1Deploy {
         motor_command_tmp.tau_ff.at(i) = 0.0;
         motor_command_tmp.q_target.at(i) = static_cast<float>(default_angles[i]);
         motor_command_tmp.dq_target.at(i) = 0.0;
-        motor_command_tmp.kp.at(i) = kps[i];
-        motor_command_tmp.kd.at(i) = kds[i];
+        motor_command_tmp.kp.at(i) = motor_kps_[i];
+        motor_command_tmp.kd.at(i) = motor_kds_[i];
       }
       time_ += control_dt_;
       if (time_ < duration_) {
@@ -2775,6 +2877,11 @@ class G1Deploy {
         dex3_hands_.open(true);
         dex3_hands_.open(false);
         std::cout << "Init Done" << std::endl;
+        // A per-launch path prevents Reset from accepting an old ready signal.
+        if (const char* ready_file = std::getenv("SONIC_SIM_READY_FILE")) {
+          std::ofstream ready(ready_file);
+          ready << "ready\n";
+        }
       }
       motor_command_buffer_.SetData(motor_command_tmp);
       return true;
@@ -2827,7 +2934,8 @@ class G1Deploy {
      *         exceeds the safety threshold (35 rad/s).
      */
     bool GatherRobotStateToLogger() {
-      auto low_state_data = low_state_buffer_.GetDataWithTime();
+      // Pin the exact requested state for all observations and its command ACK.
+      auto low_state_data = sim_lockstep_ ? sim_requested_state_ : low_state_buffer_.GetDataWithTime();
       auto imu_data = imu_torso_buffer_.GetDataWithTime();
       const std::shared_ptr<const LowState_> ls = low_state_data.data;
       const std::shared_ptr<const IMUState_> imu_torso = imu_data.data;
@@ -2926,7 +3034,8 @@ class G1Deploy {
       std::array<double, 7> right_hand_q = {0.0};
       std::array<double, 7> right_hand_dq = {0.0};
       
-      auto left_hand_state_ptr = dex3_hands_.getState(true);
+      auto left_sample = dex3_hands_.getStateWithTime(true);
+      auto left_hand_state_ptr = left_sample.data;
       if (left_hand_state_ptr) {
         for (int i = 0; i < 7; ++i) {
           left_hand_q[i] = left_hand_state_ptr->motor_state()[i].q();
@@ -2934,7 +3043,13 @@ class G1Deploy {
         }
       }
       
-      auto right_hand_state_ptr = dex3_hands_.getState(false);
+      auto right_sample = dex3_hands_.getStateWithTime(false);
+      auto right_hand_state_ptr = right_sample.data;
+      const auto ns = [](const auto& sample) -> int64_t {
+        return sample.data ? std::chrono::duration_cast<std::chrono::nanoseconds>(
+            sample.timestamp.time_since_epoch()).count() : 0;
+      };
+      recording_dds_ns_ = {ns(low_state_data), ns(left_sample), ns(right_sample)};
       if (right_hand_state_ptr) {
         for (int i = 0; i < 7; ++i) {
           right_hand_q[i] = right_hand_state_ptr->motor_state()[i].q();
@@ -3128,6 +3243,12 @@ class G1Deploy {
         obs_buffer_float[i] = static_cast<float>(obs_buffer_[i]); 
       }
 
+      if (sim_io_trace_sample_) {
+        sim_io_trace_iteration_["decoder_observation_f64"] = obs_buffer_;
+        sim_io_trace_iteration_["decoder_input_f32"] = std::vector<float>(obs_buffer_float.begin(), obs_buffer_float.end());
+        sim_io_trace_iteration_["decoder_infer_start_monotonic_ns"] = sonic_sim::PolicyIoTrace::MonotonicNs();
+      }
+
       // Run policy inference (handles CPU→GPU transfer, inference, GPU→CPU transfer)
       if (!policy_engine_->Infer()) {
         std::cerr << "✗ Error: Control policy inference failed" << std::endl;
@@ -3137,6 +3258,10 @@ class G1Deploy {
       // Access actions from control policy's internal buffer (already populated by Infer)
       auto& action_buffer = policy_engine_->GetActionBuffer();
       float* floatarr = action_buffer.data();
+      if (sim_io_trace_sample_) {
+        sim_io_trace_iteration_["decoder_raw_action_f32"] = std::vector<float>(action_buffer.begin(), action_buffer.end());
+        sim_io_trace_iteration_["decoder_infer_end_monotonic_ns"] = sonic_sim::PolicyIoTrace::MonotonicNs();
+      }
       
       MotorCommand motor_command_tmp;
       for (int i = 0; i < G1_NUM_MOTOR; i++) {
@@ -3144,11 +3269,15 @@ class G1Deploy {
         last_action[i] = static_cast<double>(floatarr[i]);
         motor_command_tmp.q_target.at(i) = static_cast<float>(default_angles[i] + action_value);
         motor_command_tmp.tau_ff.at(i) = 0.0;
-        motor_command_tmp.kp.at(i) = kps[i];
-        motor_command_tmp.kd.at(i) = kds[i];
+        motor_command_tmp.kp.at(i) = motor_kps_[i];
+        motor_command_tmp.kd.at(i) = motor_kds_[i];
         motor_command_tmp.dq_target.at(i) = 0.0;
       }
-      motor_command_buffer_.SetData(motor_command_tmp);
+      if (sim_lockstep_ || sim_async_startup_) {
+        sim_pending_motor_command_ = motor_command_tmp;
+      } else {
+        motor_command_buffer_.SetData(motor_command_tmp);
+      }
       return true;
     }
 
@@ -3817,8 +3946,47 @@ class G1Deploy {
      *    9. CurrentFrameAdvancement — advance playback cursor, blend planner.
      *    10. Periodic timing log every 50 ticks (~1 s).
      */
+    sonic_sim::RequestedReference SimAsyncRequestedReference() const {
+      // ValidateAsyncOptions requires the ZMQ manager for this protocol.
+      return static_cast<const ZMQManager&>(*input_interface_).GetRequestedReference();
+    }
+
+    // Caller holds current_motion_mutex_. Rechecked at actual inference, so a
+    // reset/mode change after the readiness notification cannot use a fallback.
+    bool SimReferenceReady() const {
+      if (!current_motion_) return false;
+      const auto& motion = *current_motion_;
+      if (sim_async_startup_) {
+        return sonic_sim::SelectedReferenceMatches(
+            SimAsyncRequestedReference(), motion.name, motion.GetEncodeMode(), operator_state.play,
+            motion.timesteps, current_frame_, motion.GetNumSmplJoints(), motion.GetNumSmplPoses());
+      }
+      return sonic_sim::ReferenceReady(
+          motion.name, motion.GetEncodeMode(), operator_state.play, motion.timesteps, current_frame_,
+          motion.GetNumSmplJoints(), motion.GetNumSmplPoses());
+    }
+
     void Control() {
       if (operator_state.stop) { return; }
+
+      if (sim_lockstep_) {
+        std::lock_guard<std::mutex> lock(current_motion_mutex_);
+        const bool ready = SimReferenceReady();
+        if (ready != sim_smpl_ready_reported_) {
+          // Other threads print multi-part cout lines. One short pipe write,
+          // including a leading newline, keeps this protocol record intact.
+          const bool streamed = ready && current_motion_ && current_motion_->name == "streamed";
+          const char* record = ready
+              ? (streamed ? "\n[SIM-SMPL] ready mode=2 joints=24 poses=21\n"
+                          : "\n[SIM-REFERENCE] ready planner_motion\n")
+              : "\n[SIM-REFERENCE] not-ready\n";
+          ssize_t written;
+          do { written = ::write(STDOUT_FILENO, record, std::strlen(record)); }
+          while (written < 0 && errno == EINTR);
+          if (written != static_cast<ssize_t>(std::strlen(record))) return;
+          sim_smpl_ready_reported_ = ready;
+        }
+      }
 
       switch (program_state_) {
         case ProgramState::INIT:
@@ -3861,6 +4029,53 @@ class G1Deploy {
             std::cout << "[ERROR] Safety check failed, stopping control." << std::endl;
             operator_state.stop = true;
             break;
+          }
+
+          if (sim_lockstep_ || sim_async_startup_) {
+            // Planner initialization happens on its own thread.  Its first
+            // generated window is normally selected by CurrentFrameAdvancement
+            // after a policy tick. Select it without inference while waiting
+            // for a valid reference so the first command is planner-conditioned.
+            bool select_initial_planner = false;
+            const bool wants_planner = sim_lockstep_ ||
+                SimAsyncRequestedReference() == sonic_sim::RequestedReference::Planner;
+            if (wants_planner && planner_ && planner_->planner_state_.enabled && planner_->planner_state_.initialized) {
+              std::lock_guard<std::mutex> lock(current_motion_mutex_);
+              select_initial_planner = current_motion_ != planner_motion_;
+            }
+            if (select_initial_planner) CurrentFrameAdvancement();
+            {
+              std::lock_guard<std::mutex> lock(current_motion_mutex_);
+              if (!SimReferenceReady()) return;
+            }
+          }
+          if (sim_lockstep_) {
+            const auto request = low_state_buffer_.GetDataWithTime();
+            if (!request.data || !sim_step_gate_.TryConsume(request.data->reserve())) {
+              // Heartbeats still refresh CheckSafety, but do not add robot
+              // history, run the neural policy, or advance the motion cursor.
+              return;
+            }
+            sim_requested_state_ = request;
+          }
+
+          sim_io_trace_sample_ = sim_lockstep_ && sonic_sim::PolicyIoTrace::Instance().SamplePolicy(sim_step_gate_.last_sequence());
+          if (sim_io_trace_sample_) {
+            sim_io_trace_iteration_ = {
+                {"stage", "policy_iteration"}, {"request_sequence", sim_step_gate_.last_sequence()},
+                {"iteration_start_monotonic_ns", sonic_sim::PolicyIoTrace::MonotonicNs()},
+                {"zmq_receipt_identity", nullptr},
+                {"zmq_to_selected_reference", "unavailable: streaming merge does not retain per-frame packet provenance"},
+                {"encoder_input_f32", nullptr}, {"encoder_output_f32", nullptr},
+                {"encoder_mode_used", nullptr}, {"smpl_reference_reads", nlohmann::json::array()},
+                {"decoder_observation_layout", nlohmann::json::array()},
+                {"encoder_observation_layout", nlohmann::json::array()}};
+            for (const auto& obs : active_obs_functions_) {
+              sim_io_trace_iteration_["decoder_observation_layout"].push_back({{"name", obs.name}, {"offset", obs.offset}, {"dimension", obs.dimension}});
+            }
+            for (const auto& obs : active_encoder_obs_functions_) {
+              sim_io_trace_iteration_["encoder_observation_layout"].push_back({{"name", obs.name}, {"offset", obs.offset}, {"dimension", obs.dimension}});
+            }
           }
 
           // NEW: Get data with timestamps for loop timing analysis
@@ -3929,6 +4144,12 @@ class G1Deploy {
           std::shared_ptr<const MotionSequence> current_motion_copy = nullptr;
           {
             std::lock_guard<std::mutex> lock(current_motion_mutex_);
+            if ((sim_lockstep_ || sim_async_startup_) && !SimReferenceReady()) {
+              if (sim_lockstep_) {
+                std::cerr << "[SIM-SMPL] reference lost before inference; command withheld" << std::endl;
+              }
+              return;
+            }
             current_frame_copy = current_frame_;
             current_motion_copy = current_motion_;
             current_encoder_mode_copy = current_motion_copy->GetEncodeMode();
@@ -3944,10 +4165,28 @@ class G1Deploy {
             // Gather all observations using modular functions
             // This may update token_state_data_ with encoder output (if encoder is used)
             if (!GatherObservations()) {
+              if (sim_async_startup_) return;
               std::cout << "✗ Error: Failed to gather observations in the middle of the control loop!" << std::endl;
               std::cout << "Stopping control system." << std::endl;
               operator_state.stop = true;
               return;
+            }
+            if ((sim_lockstep_ || sim_async_startup_) && !SimReferenceReady()) {
+              if (sim_lockstep_) {
+                std::cerr << "[SIM-SMPL] encoder fallback rejected; command withheld" << std::endl;
+              }
+              return;
+            }
+            if (sim_io_trace_sample_) {
+              sim_io_trace_iteration_["reference"] = {
+                  {"motion_label", current_motion_->name}, {"selected_frame_index", current_frame_},
+                  {"frame_index_scope", "local MotionSequence window, not publisher global frame_index"},
+                  {"frame_count", current_motion_->timesteps}, {"play", operator_state.play},
+                  {"observation_window_length", saved_frame_for_observation_window_},
+                  {"encoder_mode_after_gather", current_motion_->GetEncodeMode()}};
+              sim_io_trace_iteration_["token_state_used_f64"] = token_state_data_;
+              sim_io_trace_iteration_["encoder_executed"] = !sim_io_trace_iteration_["encoder_input_f32"].is_null();
+              sim_io_trace_iteration_["smpl_reference_read_note"] = "Reads include attempted encoder fallback modes; encoder_mode_used identifies successful mode. Empty selected indices means all joints/poses.";
             }
           } // Release lock after all observation-dependent operations
 
@@ -3983,11 +4222,17 @@ class G1Deploy {
             last_right_hand_action[i] = right_hand_joint_buffer_[i];
           }
           
+          const auto hand_command_record_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
           auto hand_joint_end_time = std::chrono::steady_clock::now();
 
           // Publish output data (state logger data, robot config, command/motion data) to all output interfaces
           for (auto& output_interface : output_interfaces_) {
             if (output_interface) {
+              if (auto* zmq = dynamic_cast<ZMQOutputHandler*>(output_interface.get())) {
+                zmq->set_recording_sample(recording_dds_ns_, hand_command_record_ns,
+                                          last_action, last_left_hand_action, last_right_hand_action);
+              }
               output_interface->publish(
                 vr_3point_position_buffer_, vr_3point_orientation_buffer_, vr_3point_compliance_buffer_,
                 left_hand_joint_buffer_, right_hand_joint_buffer_, init_ref_data_root_rot_array_,
@@ -4057,6 +4302,34 @@ class G1Deploy {
             std::cout << "Stopping control system." << std::endl;
             operator_state.stop = true;
             return;
+          }
+
+          if (sim_lockstep_) {
+            // Publish only after the entire requested iteration succeeded.
+            // The writer may repeat this packet, but can never label an old
+            // action with a newer state sequence.
+            if (sim_io_trace_sample_) {
+              sim_io_trace_iteration_["body_motor"] = TraceMotorCommand(sim_pending_motor_command_);
+              sim_io_trace_iteration_["action_mapping"] = {
+                  {"raw_action_order", "isaaclab"},
+                  {"motor_index_to_action_index", isaaclab_to_mujoco},
+                  {"action_index_to_motor_index", mujoco_to_isaaclab},
+                  {"scale_by_motor", g1_action_scale}, {"default_q_by_motor", default_angles},
+                  {"formula", "q[motor] = default_q_by_motor[motor] + raw_action[motor_index_to_action_index[motor]] * scale_by_motor[motor]"}};
+              sim_io_trace_iteration_["command_stage"] = "exact pending command immediately before SIMACK snapshot commit";
+              sonic_sim::PolicyIoTrace::Instance().Write(std::move(sim_io_trace_iteration_));
+            }
+            sim_command_buffer_.SetData(SimCommand{sim_pending_motor_command_, sim_step_gate_.last_sequence(), sim_io_trace_sample_});
+          } else if (sim_async_startup_) {
+            // Use the observation start time so an iteration that began
+            // before a new Play cannot appear fresh when it finishes.
+            const auto sequence = sonic_sim::AsyncInferenceTimestamp(obs_start_time);
+            sim_command_buffer_.SetData(SimCommand{sim_pending_motor_command_, sequence});
+            if (!sim_async_inference_logged_) {
+              std::cout << "[SIM-ASYNC] first inference reference=" << current_motion_copy->name
+                        << " mode=" << current_encoder_mode_copy << " sequence=" << sequence << std::endl;
+              sim_async_inference_logged_ = true;
+            }
           }
 
           if (logging_counter_ % 50 == 0) {
@@ -4137,6 +4410,8 @@ int main(int argc, char const* argv[]) {
     std::cout << "  --planner-motion-logfile <path>: write planner motion to a csv file if provided" << std::endl;
     std::cout << "  --policy-input-logfile <path>: write policy input tensors to a csv file if provided" << std::endl;
     std::cout << "  --disable-crc-check: disable CRC validation for MuJoCo simulation" << std::endl;
+    std::cout << "  --sim-lockstep: opt-in SON1 state-request-driven policy, ONLY lo + --disable-crc-check" << std::endl;
+    std::cout << "  --sim-async-startup: verify the async simulation reference and tag successful LowCmd inferences with SON2" << std::endl;
     std::cout << "  --obs-config <path>: specify observation configuration YAML file" << std::endl;
     std::cout << "  --encoder-file <path>: specify encoder ONNX file (optional)" << std::endl;
     std::cout << "  --planner-precision <16|32>: specify precision to run the planner model at (default: 16)" << std::endl;
@@ -4176,7 +4451,11 @@ int main(int argc, char const* argv[]) {
   std::string plannerFile = "";
 
   // Parse optional arguments
-  bool disableCrcCheck = false;\
+  bool disableCrcCheck = false;
+  bool simLockstep = false;
+  bool simAsyncStartup = false;
+  auto motorKps = kps;
+  auto motorKds = kds;
   std::string obsConfigPath = "";
   std::string encoderFile = "";
   std::string targetMotionLogfile = "";
@@ -4204,6 +4483,21 @@ int main(int argc, char const* argv[]) {
     if (std::string(argv[i]) == "--disable-crc-check") {
       disableCrcCheck = true;
       std::cout << "[INFO] CRC checking disabled for MuJoCo simulation" << std::endl;
+    } else if (std::string(argv[i]) == "--sim-lockstep") {
+      simLockstep = true;
+    } else if (std::string(argv[i]) == "--sim-async-startup") {
+      simAsyncStartup = true;
+    } else if (std::string(argv[i]) == "--motor-kp-scale" || std::string(argv[i]) == "--motor-kd-scale") {
+      const std::string option = argv[i];
+      try {
+        if (i + 1 >= argc) throw std::invalid_argument("Missing motor gain scale");
+        if (option == "--motor-kp-scale") motorKps = ScaleMotorGains(motorKps, argv[++i]);
+        else motorKds = ScaleMotorGains(motorKds, argv[++i]);
+        std::cout << "[INFO] " << option << " " << argv[i] << std::endl;
+      } catch (const std::exception& error) {
+        std::cerr << "Error: " << option << ": " << error.what() << std::endl;
+        return 1;
+      }
     } else if (std::string(argv[i]) == "--obs-config") {
       if (i + 1 < argc) {
         obsConfigPath = argv[i + 1];
@@ -4432,6 +4726,13 @@ int main(int argc, char const* argv[]) {
     }
   }
 
+  try {
+    sonic_sim::ValidateOptions(simLockstep, networkInterface, disableCrcCheck);
+    sonic_sim::ValidateAsyncOptions(simAsyncStartup, simLockstep, networkInterface, disableCrcCheck, inputType);
+  } catch (const std::invalid_argument& error) {
+    std::cerr << "Error: " << error.what() << std::endl;
+    return 1;
+  }
   std::cout << "[DEBUG] Creating G1Deploy object..." << std::endl;
   G1Deploy custom(
     networkInterface,
@@ -4461,7 +4762,11 @@ int main(int argc, char const* argv[]) {
     zmq_out_topic,
     enableMotionRecording,
     initial_compliance,
-    initial_max_close_ratio
+    initial_max_close_ratio,
+    simLockstep,
+    motorKps,
+    motorKds,
+    simAsyncStartup
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
   
@@ -4488,4 +4793,3 @@ int main(int argc, char const* argv[]) {
   std::cout << "[DEBUG] Program exiting normally..." << std::endl;
   return 0;
 }
-

@@ -36,3 +36,10 @@ datasets/
 *.mp4
 *.png
 datasets/
+
+.vscode/
+*.orig
+GR00T-WholeBodyControl/exports/
+GR00T-WholeBodyControl/install/
+GR00T-WholeBodyControl/log/
+GR00T-WholeBodyControl/gear_sonic_deploy/build-sonic-isaac/

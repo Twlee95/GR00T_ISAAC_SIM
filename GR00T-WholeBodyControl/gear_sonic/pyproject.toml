@@ -38,6 +38,9 @@ teleop = [
     "pin",
     "pyvista; platform_machine != 'aarch64'",
 ]
+# HDF5/MP4 recording in the Isaac teleoperation process. This avoids replacing
+# Isaac Sim's OpenCV build just to obtain video encoding support.
+isaac_recording = ["h5py", "imageio-ffmpeg"]
 # MuJoCo simulation (run_sim_loop.py and related scripts)
 # Usage: pip install -e "gear_sonic[sim]"
 sim = [

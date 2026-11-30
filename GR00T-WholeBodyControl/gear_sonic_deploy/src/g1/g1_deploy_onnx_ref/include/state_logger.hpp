@@ -138,9 +138,11 @@ class StateLogger {
    * @param dt_seconds     Intended logging period in seconds (informational; default 0.0)
    * @param enable_csv     If false, disable CSV output entirely (ring buffer only; default: true)
    * @param robot_config   Optional robot configuration map (model paths, frequencies, etc.) - immutable after construction
+   * @param backfill_history  Repeat the oldest available observation in incomplete history.
    */
   StateLogger(std::string csv_dir, size_t ring_capacity, int num_joints = -1, int num_actions = -1, double dt_seconds = 0.0, bool enable_csv = true,
-              std::map<std::string, std::variant<std::string, int, double, bool>> robot_config = {});
+              std::map<std::string, std::variant<std::string, int, double, bool>> robot_config = {},
+              bool backfill_history = false);
 
   // Non-copyable, movable
   StateLogger(const StateLogger&) = delete;
@@ -217,6 +219,7 @@ class StateLogger {
   int configured_num_joints_ = -1;
   int configured_num_actions_ = -1;
   bool enable_csv_ = true;
+  bool backfill_history_ = false;
 
   // Ring buffer state
   mutable std::mutex ring_mutex_;
@@ -270,4 +273,5 @@ class StateLogger {
   void writeConfigMetadata_();
 
   Entry makeZeroEntry_() const;
+  void padHistory_(std::vector<Entry>& entries, size_t count) const;
 };

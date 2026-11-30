@@ -603,14 +603,31 @@ def quaternion_multiply_np(a, b):
 
 
 def decompose_rotation_aa(rotation_aa, v2):
+    """Split axis-angle rotations as q = q_twist * q_swing (wxyz).
+
+    Zero rotation is valid. For the ambiguous 180-degree swing perpendicular
+    to the twist axis, choose identity twist and retain the complete swing.
+    """
+    rotation_aa = np.asarray(rotation_aa, dtype=np.float64)
+    v2 = np.asarray(v2, dtype=np.float64)
+    if rotation_aa.ndim != 2 or rotation_aa.shape[1] != 3 or not np.isfinite(rotation_aa).all():
+        raise ValueError("rotation_aa must be finite with shape (N, 3)")
+    if v2.shape != (3,) or not np.isfinite(v2).all() or np.linalg.norm(v2) == 0:
+        raise ValueError("twist axis must be a finite nonzero 3-vector")
+    v2 = v2 / np.linalg.norm(v2)
     angle = np.linalg.norm(rotation_aa, axis=1)[:, None]
     w = np.cos(angle / 2)
-    v = np.sin(angle / 2) * rotation_aa / angle
+    # sin(angle / 2) / angle has limit 1/2 at zero.
+    v = 0.5 * np.sinc(angle / (2 * np.pi)) * rotation_aa
     q = np.concatenate([w, v], axis=1)
 
     v_twist = np.dot(v, v2)[:, None] * v2
     q_twist = np.concatenate([w, v_twist], axis=1)
-    q_twist = q_twist / np.linalg.norm(q_twist, axis=1)[:, None]
+    twist_norm = np.linalg.norm(q_twist, axis=1)[:, None]
+    identity = np.zeros_like(q_twist)
+    identity[:, 0] = 1.0
+    q_twist = np.divide(q_twist, twist_norm, out=identity,
+                        where=twist_norm > np.finfo(np.float64).eps)
 
     q_twist_inv = q_twist * np.array([1, -1, -1, -1])
     q_swing = quaternion_multiply_np(q_twist_inv, q)

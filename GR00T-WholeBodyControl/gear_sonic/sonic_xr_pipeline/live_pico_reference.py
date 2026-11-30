@@ -103,7 +103,7 @@ def _create_live_manager_env(config, device, args_cli):
             XrCfg,
             create_isaac_teleop_device,
         )
-        from isaaclab_tasks.manager_based.locomanipulation.pick_place.locomanipulation_g1_env_cfg import (
+        from isaaclab_tasks.contrib.locomanip_pick_place.locomanipulation_g1_env_cfg import (
             _build_g1_locomanipulation_pipeline,
         )
 

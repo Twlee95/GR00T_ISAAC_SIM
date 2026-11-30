@@ -14,6 +14,7 @@ by ``install_scripts/install_pico.sh``).
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -24,6 +25,8 @@ import numpy as np
 import isaacteleop.deviceio as deviceio
 import isaacteleop.oxr as oxr
 from isaacteleop.cloudxr import CloudXRLauncher
+
+from .gui_control import GuiCommandInbox, TELEOP_CONTROL_CHANNEL_UUID
 
 
 def _default_pose_vec() -> np.ndarray:
@@ -93,7 +96,8 @@ class IsaacTeleopClient:
             cloudxr_install_dir if cloudxr_install_dir is not None else Path.home() / ".cloudxr"
         )
         self._cloudxr_env_config = str(
-            cloudxr_env_config if cloudxr_env_config is not None else Path.home() / "cloudxr.env"
+            cloudxr_env_config if cloudxr_env_config is not None else
+            os.environ.get("ISAAC_TELEOP_CLOUDXR_ENV_CONFIG", str(Path.home() / "cloudxr.env"))
         )
 
         self._exit_stack: ExitStack | None = None
@@ -102,6 +106,8 @@ class IsaacTeleopClient:
         self._hand_tracker: Any = None
         self._controller_tracker: Any = None
         self._body_tracker: Any = None
+        self._control_tracker: Any = None
+        self._gui_commands = GuiCommandInbox()
         self._cloudxr_launcher: CloudXRLauncher | None = None
 
     def _clear_trackers_and_session_ref(self) -> None:
@@ -126,6 +132,7 @@ class IsaacTeleopClient:
         self._hand_tracker = None
         self._controller_tracker = None
         self._body_tracker = None
+        self._control_tracker = None
 
     def start_streaming(self) -> None:
         """Launch CloudXR + open OpenXR session + start DeviceIO trackers."""
@@ -149,15 +156,28 @@ class IsaacTeleopClient:
                     usb_local=self._use_adb,
                 )
 
+            if os.environ.get("SONIC_CHECK_WEBXR_GATEWAY") == "1":
+                from gear_sonic.sonic_xr_pipeline.sonic_isaac.standalone_teleop import wait_for_gateway
+                wait_for_gateway()
+
             self._head_tracker = deviceio.HeadTracker()
             self._hand_tracker = deviceio.HandTracker()
             self._controller_tracker = deviceio.ControllerTracker()
-            self._body_tracker = deviceio.FullBodyTrackerPico()
+            # Teleop 1.4 uses the vendor-neutral name; keep the 1.3 fallback
+            # so the preserved legacy container can still use this workspace.
+            body_tracker_type = getattr(deviceio, "FullBodyTracker", None)
+            if body_tracker_type is None:
+                body_tracker_type = deviceio.FullBodyTrackerPico
+            self._body_tracker = body_tracker_type()
+            self._control_tracker = deviceio.MessageChannelTracker(
+                TELEOP_CONTROL_CHANNEL_UUID, "teleop_command"
+            )
             trackers = [
                 self._head_tracker,
                 self._hand_tracker,
                 self._controller_tracker,
                 self._body_tracker,
+                self._control_tracker,
             ]
             required_extensions = deviceio.DeviceIOSession.get_required_extensions(trackers)
             oxr_session = stack.enter_context(
@@ -200,11 +220,12 @@ class IsaacTeleopClient:
 
         Returns:
             Dict with keys ``left_controller``, ``right_controller``, ``head``,
-            ``left_hand``, ``right_hand``, ``full_body``. Each value is the
-            corresponding tracker's ``.data`` payload (raw DeviceIO type).
+            ``left_hand``, ``right_hand``, and ``full_body`` for the tracker
+            payloads, plus the poll start and optional body capture timestamps.
         """
         if self._deviceio_session is None:
             return None
+        poll_started_ns = time.monotonic_ns()
         try:
             self._deviceio_session.update()
         except RuntimeError as e:
@@ -213,14 +234,25 @@ class IsaacTeleopClient:
             return None
 
         session = self._deviceio_session
+        self._gui_commands.receive(self._control_tracker.get_messages(session))
+        body = self._body_tracker.get_body_pose(session)
+        # The live DeviceIO 1.4 wrapper exposes data only. A timestamped
+        # wrapper can provide the capture time in the same clock as this host.
+        body_timestamp = getattr(body, "timestamp", None)
         return {
             "left_controller": self._controller_tracker.get_left_controller(session).data,
             "right_controller": self._controller_tracker.get_right_controller(session).data,
             "head": self._head_tracker.get_head(session).data,
             "left_hand": self._hand_tracker.get_left_hand(session).data,
             "right_hand": self._hand_tracker.get_right_hand(session).data,
-            "full_body": self._body_tracker.get_body_pose(session).data,
+            "full_body": body.data,
+            "body_capture_ns": getattr(body_timestamp, "sample_time_local_common_clock", None),
+            "poll_started_ns": poll_started_ns,
         }
+
+    def get_control_commands(self) -> list[str]:
+        """Drain GUI Play/Stop/Reset received by the tracking thread."""
+        return self._gui_commands.drain()
 
     def get_pose_by_name(self, name: str) -> np.ndarray:
         """Return ``[x, y, z, qx, qy, qz, qw]`` for ``name`` ∈ {left_controller, right_controller, headset}."""
