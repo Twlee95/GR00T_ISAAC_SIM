@@ -9,6 +9,7 @@ rad/s, while odometry velocity is explicitly WORLD-frame m/s and rad/s.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import operator
@@ -174,11 +175,18 @@ class DDSBridge:
             publisher.Init()
             self._publishers[key] = publisher
             self._messages[key] = default()
+        # SONIC_DDS_BODY_CMD_ONLY=1 (Inspire hands): Dex3 hand commands are never applied
+        # (inspire_hand.py: indices = body only), so skip rt/dex3/*/cmd (~500 Hz each).
+        body_only = os.environ.get("SONIC_DDS_BODY_CMD_ONLY", "0") == "1"
+        if body_only:
+            print("[SONIC-DDS] body-only command subscription: rt/dex3/left|right/cmd skipped", flush=True)
         for group, topic, kind in (
             ("body", "rt/lowcmd", LowCmd_),
             ("left_hand", "rt/dex3/left/cmd", HandCmd_),
             ("right_hand", "rt/dex3/right/cmd", HandCmd_),
         ):
+            if body_only and group != "body":
+                continue
             subscriber = ChannelSubscriber(topic, kind)
             self._channels.append(subscriber)
             subscriber.Init(lambda message, group=group: self._on_command(group, message), 1)
@@ -436,7 +444,10 @@ class DDSBridge:
         # Publish ancillary state first: the LowState request is the barrier
         # observed by the controller. DDS topics are not a multi-topic atomic
         # transaction, so only the LowState body/IMU snapshot is ACK-guaranteed.
-        for key in (*[key for key in self._publishers if key != "body"], "body"):
+        # SONIC_DDS_STATE_MIN=1: the SONIC deploy subscribes only rt/lowstate and rt/secondary_imu for
+        # control (odostate is not subscribed; dex3 hand state only feeds its CSV state logger).
+        skip = ("odom", "left_hand", "right_hand") if os.environ.get("SONIC_DDS_STATE_MIN", "0") == "1" else ()
+        for key in (*[key for key in self._publishers if key != "body" and key not in skip], "body"):
             if self._publishers[key].Write(self._messages[key]) is False:
                 raise RuntimeError(f"DDS state publication failed for {key}")
 

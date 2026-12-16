@@ -18,6 +18,7 @@ services:
       IS_THOR: "true"
       # Spark has one GPU; start_sonic_mjwarp_sim.sh defaults this to 1 (RTX GPUs 0,1).
       SONIC_RENDER_MULTI_GPU: "0"
+      LD_PRELOAD: /lib/aarch64-linux-gnu/libgomp.so.1
     volumes:
       - ${HOME}/workspace/Isaac-GR00T-N1.7/GR00T-WholeBodyControl/isaac-teleop-share:/share
       - ${HOME}/workspace:/root/workspace

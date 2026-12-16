@@ -40,6 +40,9 @@ RENDER_SETTING_KEYS = (
     "/rtx/post/dlss/execMode", "/rtx/post/aa/op", "/rtx/pathtracing/cached/retrace",
     "/rtx/rendermode", "/rtx/minimal/mode", "/rtx/sceneDb/ambientLightIntensity", "/renderer/multiGpu/enabled", "/renderer/multiGpu/activeGpus", "/renderer/activeGpu",
     "/app/asyncRendering", "/omni/replicator/asyncRendering",
+    "/app/asyncRenderingLowLatency", "/app/omni.usd/asyncHandshake",
+    "/rtx-transient/resourcemanager/texturestreaming/enabled",
+    "/persistent/xr/profile/ar/foveation/warped/resolutionMultiplier", "/persistent/xr/profile/ar/foveation/warped/insetSize",
     # RT2 (RTPT) bounces/caching and real-time multi-GPU (omni.rtx.settings.core 0.7.2 widgets)
     "/rtx/rtpt/cached/enabled", "/rtx/rtpt/maxBounces", "/rtx/rtpt/maxSpecularAndTransmissionBounces",
     "/rtx/realtime/mgpu/enabled", "/rtx/realtime/mgpu/tileCount",
@@ -76,6 +79,21 @@ def render_overrides():
         overrides["/rtx/minimal/mode"] = int(os.environ["SONIC_RT_MINIMAL_MODE"])
     if os.environ.get("SONIC_RT_AMBIENT"):
         overrides["/rtx/sceneDb/ambientLightIntensity"] = float(os.environ["SONIC_RT_AMBIENT"])
+    # SONIC_RT_EXTRA="key=value,key=value": extra carb settings (kit args at launch, re-applied at Play).
+    for item in filter(None, os.environ.get("SONIC_RT_EXTRA", "").split(",")):
+        key, value = item.split("=", 1)
+        value = value.strip()
+        if value.lower() in ("true", "false"):
+            parsed = value.lower() == "true"
+        else:
+            try:
+                parsed = int(value)
+            except ValueError:
+                try:
+                    parsed = float(value)
+                except ValueError:
+                    parsed = value
+        overrides[key.strip()] = parsed
     if os.environ.get("SONIC_RENDER_TUNE", "0") != "1":
         return overrides
     overrides.update({
@@ -768,6 +786,7 @@ def main(argv=None):
                           f"(target {1000.0 / args.record_hz:.1f} ms)", flush=True)
                     print("[SONIC-PERF] stage median ms: " + ", ".join(
                         f"{key}={_np.median(values):.1f}" for key, values in perf_stage.items()), flush=True)
+                    print("[SONIC-PERF] stage p90/max ms: " + ", ".join(f"{key}={_np.percentile(values, 90):.1f}/{_np.max(values):.1f}" for key, values in perf_stage.items()), flush=True)
                     if args.cpu_mujoco:
                         try:
                             from .configuration import mujoco_sleep_status
