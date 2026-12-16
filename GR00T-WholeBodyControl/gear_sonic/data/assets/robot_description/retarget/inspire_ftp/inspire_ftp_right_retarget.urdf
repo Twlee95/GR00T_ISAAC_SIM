@@ -1,0 +1,217 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="Rhand">
+  <mujoco>
+    <compiler meshdir="meshes" discardvisual="false" />
+  </mujoco>
+  <link name="right_base_link">
+    <inertial>
+      <origin xyz="4.56066702604653E-05 -0.003106244650993 0.0721752784828355" rpy="0 0 0" />
+      <mass value="0.62266" />
+      <inertia ixx="0.000238088630601122" ixy="-1.16726665812887E-06" ixz="5.77609124558337E-07" iyy="0.00028210406583092" iyz="1.55368683899448E-05" izz="0.000154836898082308" />
+    </inertial>
+  </link>
+  <link name="right_thumb_1">
+    <inertial>
+      <origin xyz="-0.000892586815740379 0.000344905600937098 0.00159994421661698" rpy="0 0 0" />
+      <mass value="0.00746" />
+      <inertia ixx="1.29835194524364E-07" ixy="-5.71160730713237E-09" ixz="1.48758957374632E-08" iyy="1.11222050936534E-07" iyz="-2.10521827472609E-09" izz="7.03400601569091E-08" />
+    </inertial>
+  </link>
+  <joint name="right_thumb_1_joint" type="revolute">
+    <origin xyz="-0.0269 0.02101 0.0689" rpy="0 0 0" />
+    <parent link="right_base_link" />
+    <child link="right_thumb_1" />
+    <axis xyz="0 0 -1" />
+    <limit lower="0" upper="1.6581" effort="10" velocity="1" />
+  </joint>
+  <link name="right_thumb_2">
+    <inertial>
+      <origin xyz="0.0138310184561186 0.0119153040965892 -0.0066040787609158" rpy="0 0 0" />
+      <mass value="0.04264" />
+      <inertia ixx="1.07086820134242E-06" ixy="-7.72811128729268E-08" ixz="1.6492356088499E-09" iyy="9.9489890406106E-07" iyz="-1.72519450001931E-09" izz="1.35184010899012E-06" />
+    </inertial>
+  </link>
+  <joint name="right_thumb_2_joint" type="revolute">
+    <origin xyz="-0.0079252 0.0090599 0.0052" rpy="1.5708 0 2.8798" />
+    <parent link="right_thumb_1" />
+    <child link="right_thumb_2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="0.5864" effort="10" velocity="1" />
+  </joint>
+  <link name="right_thumb_3">
+    <inertial>
+      <origin xyz="0.0108798353899717 0.0042597051968735 -0.00764637401672714" rpy="0 0 0" />
+      <mass value="0.01501" />
+      <inertia ixx="5.19560132472211E-07" ixy="-1.00415069131876E-07" ixz="-9.80140512897539E-11" iyy="5.03378983794322E-07" iyz="-1.59532488112783E-10" izz="5.33618730069293E-07" />
+    </inertial>
+  </link>
+  <joint name="right_thumb_3_joint" type="revolute">
+    <origin xyz="0.031403 0.021069 0.00095" rpy="0 0 0" />
+    <parent link="right_thumb_2" />
+    <child link="right_thumb_3" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="0.5" effort="10" velocity="1" />
+    <mimic joint="right_thumb_2_joint" multiplier="0.8024" offset="0" />
+  </joint>
+  <link name="right_thumb_4">
+    <inertial>
+      <origin xyz="0.0163213285767181 0.00521948646562768 -0.00735105906992692" rpy="0 0 0" />
+      <mass value="0.00972" />
+      <inertia ixx="5.94898170313626E-07" ixy="-2.54243319254154E-07" ixz="-3.85279480113408E-11" iyy="7.79213727447204E-07" iyz="1.05044609120841E-10" izz="8.99837239850073E-07" />
+    </inertial>
+  </link>
+  <joint name="right_thumb_4_joint" type="revolute">
+    <origin xyz="0.021903 0.012816 -0.0003" rpy="0 0 0" />
+    <parent link="right_thumb_3" />
+    <child link="right_thumb_4" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="10" velocity="1" />
+    <mimic joint="right_thumb_2_joint" multiplier="0.76123688" offset="0" />
+  </joint>
+  <link name="right_index_1">
+    <inertial>
+      <origin xyz="-0.00219417482969622 0.0127409366565626 -0.00664941200246505" rpy="0 0 0" />
+      <mass value="0.02841" />
+      <inertia ixx="1.13161497176563E-06" ixy="7.33862739323413E-08" ixz="1.02122975969852E-11" iyy="5.50297969803493E-07" iyz="2.465893504551E-11" izz="1.17483803325344E-06" />
+    </inertial>
+  </link>
+  <joint name="right_index_1_joint" type="revolute">
+    <origin xyz="-0.038679 0.00056467 0.1564" rpy="1.6057 0 -1.5708" />
+    <parent link="right_base_link" />
+    <child link="right_index_1" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="1.4381" effort="10" velocity="1" />
+  </joint>
+  <link name="right_index_2">
+    <inertial>
+      <origin xyz="0.00053282674431529 0.0253434850963997 -0.00609291472256712" rpy="0 0 0" />
+      <mass value="0.01218" />
+      <inertia ixx="2.11107718074946E-06" ixy="3.78350673743143E-07" ixz="-4.27563147991044E-10" iyy="3.7048516715658E-07" iyz="2.82151424550267E-09" izz="2.14315437386293E-06" />
+    </inertial>
+  </link>
+  <joint name="right_index_2_joint" type="revolute">
+    <origin xyz="-0.0034259 0.032596 -0.00055" rpy="0 0 0" />
+    <parent link="right_index_1" />
+    <child link="right_index_2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="10" velocity="1" />
+    <mimic joint="right_index_1_joint" multiplier="1.0843" offset="0" />
+  </joint>
+  <link name="right_middle_1">
+    <inertial>
+      <origin xyz="-0.00219417478814514 0.0127409366268324 -0.00664941207814898" rpy="0 0 0" />
+      <mass value="0.02841" />
+      <inertia ixx="1.1316149557554E-06" ixy="7.33862743651549E-08" ixz="1.02132031162304E-11" iyy="5.50297969652712E-07" iyz="2.46615051816588E-11" izz="1.17483802522199E-06" />
+    </inertial>
+  </link>
+  <joint name="right_middle_1_joint" type="revolute">
+    <origin xyz="-0.0171 0.00056467 0.157" rpy="1.5708 0 -1.5708" />
+    <parent link="right_base_link" />
+    <child link="right_middle_1" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="1.4381" effort="10" velocity="1" />
+  </joint>
+  <link name="right_middle_2">
+    <inertial>
+      <origin xyz="-9.21583803522863E-05 0.0270332758922563 -0.00610054154137712" rpy="0 0 0" />
+      <mass value="0.01561" />
+      <inertia ixx="2.58635805719435E-06" ixy="4.53231180080783E-07" ixz="-7.60066680662939E-12" iyy="4.10296161873934E-07" iyz="7.98220547148583E-11" izz="2.62934430889061E-06" />
+    </inertial>
+  </link>
+  <joint name="right_middle_2_joint" type="revolute">
+    <origin xyz="-0.0034259 0.032596 -0.00055" rpy="0 0 0" />
+    <parent link="right_middle_1" />
+    <child link="right_middle_2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="10" velocity="1" />
+    <mimic joint="right_middle_1_joint" multiplier="1.0843" offset="0" />
+  </joint>
+  <link name="right_ring_1">
+    <inertial>
+      <origin xyz="-0.00219417465246989 0.0127409362160862 -0.0066494113506478" rpy="0 0 0" />
+      <mass value="0.02841" />
+      <inertia ixx="1.13161521046633E-06" ixy="7.33862976638613E-08" ixz="1.02299251281265E-11" iyy="5.50298017624686E-07" iyz="2.46423372584933E-11" izz="1.17483820891763E-06" />
+    </inertial>
+  </link>
+  <joint name="right_ring_1_joint" type="revolute">
+    <origin xyz="0.0045302 0.00056467 0.15683" rpy="1.5184 0 -1.5708" />
+    <parent link="right_base_link" />
+    <child link="right_ring_1" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="1.4381" effort="10" velocity="1" />
+  </joint>
+  <link name="right_ring_2">
+    <inertial>
+      <origin xyz="0.000532825578113461 0.02534346612146 -0.00609293344206238" rpy="0 0 0" />
+      <mass value="0.01281" />
+      <inertia ixx="2.1110771068108E-06" ixy="3.78350047415621E-07" ixz="-4.27359495460949E-10" iyy="3.70485089846105E-07" iyz="2.82233622984192E-09" izz="2.14315369799671E-06" />
+    </inertial>
+  </link>
+  <joint name="right_ring_2_joint" type="revolute">
+    <origin xyz="-0.0034259 0.032596 -0.00055" rpy="0 0 0" />
+    <parent link="right_ring_1" />
+    <child link="right_ring_2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="10" velocity="1" />
+    <mimic joint="right_ring_1_joint" multiplier="1.0843" offset="0" />
+  </joint>
+  <link name="right_little_1">
+    <inertial>
+      <origin xyz="-0.00219418424084009 0.0127409391731467 -0.00664940009923338" rpy="0 0 0" />
+      <mass value="0.02841" />
+      <inertia ixx="1.13161476879442E-06" ixy="7.33861803205532E-08" ixz="9.70201262730489E-12" iyy="5.50297118553785E-07" iyz="2.47668324333468E-11" izz="1.17483808711618E-06" />
+    </inertial>
+  </link>
+  <joint name="right_little_1_joint" type="revolute">
+    <origin xyz="0.025916 0.00056467 0.15365" rpy="1.4661 0 -1.5708" />
+    <parent link="right_base_link" />
+    <child link="right_little_1" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="1.4381" effort="10" velocity="1" />
+  </joint>
+  <link name="right_little_2">
+    <inertial>
+      <origin xyz="0.00142962322858008 0.0206390061213492 -0.00609937271859847" rpy="0 0 0" />
+      <mass value="0.00957" />
+      <inertia ixx="1.1469386346846E-06" ixy="2.22234007983847E-07" ixz="3.68343779413029E-11" iyy="2.66181840844389E-07" iyz="-2.048922749441E-11" izz="1.15056368955352E-06" />
+    </inertial>
+  </link>
+  <joint name="right_little_2_joint" type="revolute">
+    <origin xyz="-0.0034259 0.032596 -0.00055" rpy="0 0 0" />
+    <parent link="right_little_1" />
+    <child link="right_little_2" />
+    <axis xyz="0 0 1" />
+    <limit lower="0" upper="3.14" effort="10" velocity="1" />
+    <mimic joint="right_little_1_joint" multiplier="1.0843" offset="0" />
+  </joint>
+  <link name="right_thumb_tip" />
+  <joint name="right_thumb_tip_joint" type="fixed">
+    <origin xyz="0.031421 0.013223 -0.010529" rpy="0 0 0" />
+    <parent link="right_thumb_4" />
+    <child link="right_thumb_tip" />
+  </joint>
+  <link name="right_index_tip" />
+  <joint name="right_index_tip_joint" type="fixed">
+    <origin xyz="-0.007724 0.051981 -0.009178" rpy="0 0 0" />
+    <parent link="right_index_2" />
+    <child link="right_index_tip" />
+  </joint>
+  <link name="right_middle_tip" />
+  <joint name="right_middle_tip_joint" type="fixed">
+    <origin xyz="-0.008801 0.055575 -0.008932" rpy="0 0 0" />
+    <parent link="right_middle_2" />
+    <child link="right_middle_tip" />
+  </joint>
+  <link name="right_ring_tip" />
+  <joint name="right_ring_tip_joint" type="fixed">
+    <origin xyz="-0.007724 0.051981 -0.009178" rpy="0 0 0" />
+    <parent link="right_ring_2" />
+    <child link="right_ring_tip" />
+  </joint>
+  <link name="right_little_tip" />
+  <joint name="right_little_tip_joint" type="fixed">
+    <origin xyz="-0.005571 0.042090 -0.009532" rpy="0 0 0" />
+    <parent link="right_little_2" />
+    <child link="right_little_tip" />
+  </joint>
+</robot>

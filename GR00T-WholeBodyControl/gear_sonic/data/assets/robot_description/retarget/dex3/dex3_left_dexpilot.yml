@@ -1,0 +1,15 @@
+# dex-retargeting 0.5.0 config: Dex3-1 left hand from OpenXR hand tracking.
+# Values from unitreerobotics/xr_teleoperate assets/unitree_hand/unitree_dex3.yml (left, commit 7e5026e):
+# DexPilot, wrist base_link, tips thumb/index/middle, scaling 1.0, low-pass 0.2.
+# Unitree's target_link_human_indices_dexpilot [[9,14,14,0,0,0],[4,4,9,4,9,14]] (WebXR 25-point layout)
+# is the same thumb/index/middle-tip and wrist pairing as dex-retargeting's default for 3 fingers on the
+# 21-point layout ([[8,12,12,0,0,0],[4,4,8,4,8,12]]), so it is left at the default here.
+# urdf_path is replaced at runtime by dex3_retarget.py.
+retargeting:
+  type: DexPilot
+  urdf_path: dex3_left_retarget.urdf
+  wrist_link_name: base_link
+  finger_tip_link_names: [thumb_tip, index_tip, middle_tip]
+  target_joint_names: [left_hand_thumb_0_joint, left_hand_thumb_1_joint, left_hand_thumb_2_joint, left_hand_middle_0_joint, left_hand_middle_1_joint, left_hand_index_0_joint, left_hand_index_1_joint]
+  scaling_factor: 1.0
+  low_pass_alpha: 0.2

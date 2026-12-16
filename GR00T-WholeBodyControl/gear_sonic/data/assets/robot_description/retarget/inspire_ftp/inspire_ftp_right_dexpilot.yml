@@ -1,0 +1,11 @@
+# dex-retargeting 0.5.0 config: Inspire FTP right hand (G1 RH56DFTP) from OpenXR hand tracking.
+# Same settings as Isaac Lab v3.0.0 unitree_hand_right_dexpilot.yml (DexPilot, scaling 1.2, low-pass 0.2),
+# with the FTP joint/link names. urdf_path is replaced at runtime by inspire_retarget.py.
+retargeting:
+  type: DexPilot
+  urdf_path: inspire_ftp_right_retarget.urdf
+  wrist_link_name: right_base_link
+  finger_tip_link_names: [right_thumb_tip, right_index_tip, right_middle_tip, right_ring_tip, right_little_tip]
+  target_joint_names: [right_thumb_1_joint, right_thumb_2_joint, right_index_1_joint, right_middle_1_joint, right_ring_1_joint, right_little_1_joint]
+  scaling_factor: 1.2
+  low_pass_alpha: 0.2
