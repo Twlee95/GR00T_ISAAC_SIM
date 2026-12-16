@@ -1,0 +1,115 @@
+# DGX Spark (linux/arm64) build of the same GA stack as Dockerfile.ga:
+#   Isaac Sim 6.2.0 + Isaac Lab v3.0.0 (e3f7d9ff) + Isaac Teleop 1.4.145.
+# Differences from Dockerfile.ga, each needed on aarch64:
+#   - CUDA 13 base image (Isaac Lab: DGX Spark requires CUDA 13 or newer).
+#   - TensorRT 10.13.3.9 +cuda13.0 from the SBSA CUDA repo (x86 GA pin is +cuda12.9).
+#   - ONNX Runtime C++ 1.16.3 aarch64 archive instead of linux-x64.
+#   - Unitree CycloneDDS libraries from thirdparty/lib/aarch64.
+#   - targets/aarch64-linux -> sbsa-linux alias, because the SONIC deploy CMake
+#     looks for CUDA libraries under targets/aarch64-linux (Jetson layout).
+#   - IS_THOR=true so the SONIC deploy CMake does not link Jetson DLA (cudla).
+#   - No onnxruntime-gpu: PyPI has no linux aarch64 wheel for 1.26.0. The
+#     teleop runtime does not import Python onnxruntime (policy runs in C++).
+#   - isaacteleop is installed from its aarch64 wheel; Isaac Lab's teleop extra
+#     only selects it on x86_64 (uv.lock marker).
+# imgui 2.0.0 and cyclonedds 0.10.2 have no cp312 wheel on any Linux arch, so
+# they build from sdist here exactly as they already do in Dockerfile.ga.
+FROM nvidia/cuda:13.0.1-runtime-ubuntu24.04
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG ISAACLAB_REF=v3.0.0
+ARG ISAACLAB_COMMIT=e3f7d9ff1f5d7f8280de3ece9000b7117f66bcf4
+ARG ISAAC_TELEOP_VERSION=1.4.145
+ARG ONNXRUNTIME_VERSION=1.16.3
+# Same TensorRT release as Dockerfile.ga (10.13.3.9), CUDA 13.0 build for SBSA.
+# Unpinned apt would pull TensorRT 11.x (+cuda13.5) from the CUDA repo.
+ARG TENSORRT_VERSION=10.13.3.9-1+cuda13.0
+ENV DEBIAN_FRONTEND=noninteractive ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES \
+    ISAACLAB_PATH=/opt/IsaacLab \
+    VIRTUAL_ENV=/opt/venv \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON=/usr/bin/python3.12 \
+    UV_PYTHON_PREFERENCE=only-system \
+    UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=10 \
+    CYCLONEDDS_HOME=/opt/sonic-isaac-deps/cyclonedds-unitree \
+    MUJOCO_GL=disable \
+    IS_THOR=true
+ENV LD_LIBRARY_PATH=/opt/sonic-isaac-deps/cyclonedds-unitree/lib:/opt/onnxruntime/lib:/usr/local/cuda-13.0/lib64:${LD_LIBRARY_PATH}
+ENV TensorRT_ROOT=/usr CUDAToolkit_ROOT=/usr/local/cuda-13.0 onnxruntime_ROOT=/opt/onnxruntime
+
+RUN test "$(uname -m)" = aarch64
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 python3.12-venv python3.12-dev \
+    ca-certificates git git-lfs wget curl just clang build-essential cmake pkg-config \
+    libyaml-cpp-dev libeigen3-dev libmsgpack-dev libzmq3-dev cppzmq-dev \
+    nlohmann-json3-dev libgtest-dev zlib1g-dev libssl-dev \
+    libgl1 libglu1-mesa libegl1 libglib2.0-0 libxrandr2 libxinerama1 libxcursor1 libxi6 libvulkan1 libxt6 \
+    cuda-nvcc-13-0 cuda-cudart-dev-13-0 \
+    libnvinfer10=${TENSORRT_VERSION} libnvinfer-dev=${TENSORRT_VERSION} \
+    libnvinfer-headers-dev=${TENSORRT_VERSION} libnvinfer-headers-plugin-dev=${TENSORRT_VERSION} \
+    libnvinfer-plugin10=${TENSORRT_VERSION} libnvinfer-plugin-dev=${TENSORRT_VERSION} \
+    libnvinfer-lean10=${TENSORRT_VERSION} libnvinfer-lean-dev=${TENSORRT_VERSION} \
+    libnvinfer-dispatch10=${TENSORRT_VERSION} libnvinfer-dispatch-dev=${TENSORRT_VERSION} \
+    libnvinfer-vc-plugin10=${TENSORRT_VERSION} libnvinfer-vc-plugin-dev=${TENSORRT_VERSION} \
+    libnvonnxparsers10=${TENSORRT_VERSION} libnvonnxparsers-dev=${TENSORRT_VERSION} \
+ && rm -rf /var/lib/apt/lists/*
+RUN if [ ! -e /usr/local/cuda-13.0/targets/aarch64-linux ]; then \
+      ln -s sbsa-linux /usr/local/cuda-13.0/targets/aarch64-linux; fi
+RUN curl --fail --location --retry 3 \
+      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-aarch64-${ONNXRUNTIME_VERSION}.tgz" \
+      --output /tmp/onnxruntime.tgz \
+ && tar -xzf /tmp/onnxruntime.tgz -C /opt \
+ && mv "/opt/onnxruntime-linux-aarch64-${ONNXRUNTIME_VERSION}" /opt/onnxruntime \
+ && rm /tmp/onnxruntime.tgz
+COPY --from=wbc gear_sonic_deploy/thirdparty/unitree_sdk2/thirdparty/include/ /opt/sonic-isaac-deps/cyclonedds-unitree/include/
+COPY --from=wbc gear_sonic_deploy/thirdparty/unitree_sdk2/thirdparty/lib/aarch64/ /opt/sonic-isaac-deps/cyclonedds-unitree/lib/
+RUN mkdir -p /opt/sonic-isaac-deps/cyclonedds-unitree/bin \
+ && python3.12 -m venv /opt/venv
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/venv/bin/python -m pip install --upgrade pip uv==0.12.9
+RUN GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "${ISAACLAB_REF}" \
+      https://github.com/isaac-sim/IsaacLab.git "${ISAACLAB_PATH}" \
+ && test "$(git -C "${ISAACLAB_PATH}" rev-parse HEAD)" = "${ISAACLAB_COMMIT}"
+
+ENV PATH=/opt/venv/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /opt/IsaacLab
+# Same locked release dependencies as Dockerfile.ga. On aarch64 the Lab teleop
+# extra is gated off by platform markers; Isaac Teleop is installed below.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --inexact --extra isaacsim --extra teleop --extra mimic \
+      --extra rsl-rl
+
+COPY ga-overrides.txt /opt/isaac-ga-overrides.txt
+COPY --from=wbc external_dependencies/unitree_sdk2_python/ /opt/unitree_sdk2_python/
+# isaacteleop 1.4.145 publishes a cp312 aarch64 wheel. Its retargeters extra
+# needs nlopt; nlopt 2.11.0 is the first release with a cp312 aarch64 wheel.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python \
+      --overrides /opt/isaac-ga-overrides.txt \
+      "isaacteleop[cloudxr,retargeters,ui]==${ISAAC_TELEOP_VERSION}" \
+      "nlopt>=2.11.0" \
+      addict easydict einx hydra-core loguru pyzmq pyquaternion \
+      vector-quantize-pytorch accelerate datasets dill pandas joblib msgpack \
+      cyclonedds==0.10.2 \
+ && uv pip install --python /opt/venv/bin/python --no-deps --editable \
+      /opt/unitree_sdk2_python
+
+RUN python3 -c 'from isaaclab.cli.commands.install import _repoint_prebundle_packages; _repoint_prebundle_packages()' \
+ && bash /opt/IsaacLab/docker/scripts/install_carb_env_shim.sh /opt/venv/lib/python3.12/site-packages/isaacsim
+# Same runtime reconciliation as Dockerfile.ga, without the onnxruntime-gpu swap.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv --no-config pip install --python /opt/venv/bin/python --no-deps \
+      numpy==2.3.1 huggingface-hub==1.16.1 datasets==5.0.1 click==8.3.3 idna==3.10 \
+ && uv --no-config pip uninstall --python /opt/venv/bin/python httpx2 httpcore2
+COPY verify-spark.py /usr/local/lib/verify-isaac-spark.py
+RUN python3 /usr/local/lib/verify-isaac-spark.py
+COPY check-sonic-deps-spark.sh /usr/local/bin/check-sonic-deps
+RUN chmod +x /usr/local/bin/check-sonic-deps && check-sonic-deps
+LABEL org.opencontainers.image.version="6.2.0-ga-spark" \
+      local.isaaclab.ref="v3.0.0" \
+      local.isaaclab.commit="e3f7d9ff1f5d7f8280de3ece9000b7117f66bcf4" \
+      local.isaacteleop.version="1.4.145"
+ENV UV_PYTHON=/opt/venv/bin/python UV_NO_SYNC=1
+CMD ["bash"]
