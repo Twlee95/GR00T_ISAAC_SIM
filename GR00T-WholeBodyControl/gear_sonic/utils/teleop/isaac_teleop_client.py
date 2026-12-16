@@ -14,8 +14,11 @@ by ``install_scripts/install_pico.sh``).
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -27,6 +30,22 @@ import isaacteleop.oxr as oxr
 from isaacteleop.cloudxr import CloudXRLauncher
 
 from .gui_control import GuiCommandInbox, TELEOP_CONTROL_CHANNEL_UUID
+
+# Patched Isaac Teleop 1.4.145 web client (isaac-teleop-share/xr_client, mounted at /share/xr_client):
+# served by the CloudXR WSS proxy at https://<server>:48322/client/ (isaacteleop host_client), so the
+# headset needs no new certificate. The patch adds one server -> client message,
+# {"type": "teleop_state", "message": {"state": "stopped" | "running"}}, that sets the GUI Play state.
+XR_CLIENT_DIR = Path(os.environ.get("SONIC_XR_CLIENT_DIR", "/share/xr_client"))
+
+
+def host_xr_client() -> bool:
+    """SONIC_XR_HOST_CLIENT=0 keeps the GitHub Pages client; default: host the patched client."""
+    return (os.environ.get("SONIC_XR_HOST_CLIENT", "1").strip() != "0"
+            and (XR_CLIENT_DIR / "index.html").is_file() and (XR_CLIENT_DIR / "bundle.js").is_file())
+
+
+if host_xr_client():
+    os.environ.setdefault("TELEOP_WEB_CLIENT_STATIC_DIR", str(XR_CLIENT_DIR))
 
 
 def _default_pose_vec() -> np.ndarray:
@@ -108,6 +127,9 @@ class IsaacTeleopClient:
         self._body_tracker: Any = None
         self._control_tracker: Any = None
         self._gui_commands = GuiCommandInbox()
+        # Server -> client messages, sent by the DeviceIO polling thread (same thread as update()).
+        self._outbox: deque[bytes] = deque()
+        self._outbox_lock = threading.Lock()
         self._cloudxr_launcher: CloudXRLauncher | None = None
 
     def _clear_trackers_and_session_ref(self) -> None:
@@ -154,6 +176,7 @@ class IsaacTeleopClient:
                     accept_eula=True,
                     setup_oob=self._use_adb,
                     usb_local=self._use_adb,
+                    host_client=host_xr_client() and not self._use_adb,
                 )
 
             if os.environ.get("SONIC_CHECK_WEBXR_GATEWAY") == "1":
@@ -234,6 +257,7 @@ class IsaacTeleopClient:
             return None
 
         session = self._deviceio_session
+        self._flush_outbox(session)
         self._gui_commands.receive(self._control_tracker.get_messages(session))
         body = self._body_tracker.get_body_pose(session)
         # The live DeviceIO 1.4 wrapper exposes data only. A timestamped
@@ -253,6 +277,36 @@ class IsaacTeleopClient:
     def get_control_commands(self) -> list[str]:
         """Drain GUI Play/Stop/Reset received by the tracking thread."""
         return self._gui_commands.drain()
+
+    def send_gui_message(self, message: dict) -> None:
+        """Queue a JSON message for the web client on the teleop control channel (any thread)."""
+        with self._outbox_lock:
+            self._outbox.append(json.dumps(message).encode("utf-8"))
+            self._outbox_since = time.monotonic()
+            self._outbox_warned = False
+        print(f"IsaacTeleopClient: queued for web client {json.dumps(message)}", flush=True)
+
+    def _flush_outbox(self, session: Any) -> None:
+        """Send queued messages once the channel is connected (isaacteleop MessageChannelSource order)."""
+        if not self._outbox or self._control_tracker is None:
+            return
+        from isaacteleop.schema import MessageChannelMessages
+        status = self._control_tracker.get_status(session)
+        if int(status) != int(deviceio.MessageChannelStatus.CONNECTED):
+            if not getattr(self, "_outbox_warned", True) and time.monotonic() - self._outbox_since > 2.0:
+                self._outbox_warned = True
+                print(f"IsaacTeleopClient: web client message waiting, control channel status {status}", flush=True)
+            return
+        with self._outbox_lock:
+            while self._outbox:
+                payload = self._outbox[0]
+                try:
+                    self._control_tracker.send_message(session, MessageChannelMessages(payload))
+                except Exception as exc:  # keep the message for the next poll
+                    print(f"IsaacTeleopClient: client message send failed ({exc}); retrying", flush=True)
+                    return
+                self._outbox.popleft()
+                print(f"IsaacTeleopClient: sent to web client {payload.decode('utf-8')}", flush=True)
 
     def get_pose_by_name(self, name: str) -> np.ndarray:
         """Return ``[x, y, z, qx, qy, qz, qw]`` for ``name`` ∈ {left_controller, right_controller, headset}."""

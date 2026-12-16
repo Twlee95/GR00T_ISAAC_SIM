@@ -169,6 +169,8 @@ def step_frame(env, adapter, physics_dt, substeps, sim_time, *, view_only=False,
                 _ARMDIAG.ACTIVE.observe_command(record)
             if diagnostics is not None and sim_time == 0.0:
                 diagnostics.observe(adapter, record, sim_time)
+        if getattr(env, "drill_task", None) is not None:
+            env.drill_task.tick()
         PARTS.run("write_sim", env.scene.write_data_to_sim)
         t = mark("write_sim", t)
         PARTS.run("sim_step", env.sim.step, render=False)
@@ -200,6 +202,8 @@ def step_frame(env, adapter, physics_dt, substeps, sim_time, *, view_only=False,
 
 def reset_scene(env, adapter, startup):
     env.reset()
+    if getattr(env, "drill_task", None) is not None:
+        env.drill_task.reset()
     adapter.bridge.clear_commands()
     adapter.reset()
     if startup is not None:
@@ -248,6 +252,9 @@ def main(argv=None):
                              "heading and put the viewpoint back at the --xr-view-right/--xr-view-back offset "
                              "in the robot's frame; view only, robot control unchanged (default: y; "
                              "SONIC uses face buttons only in combos, which cancel the press)")
+    parser.add_argument("--xr-realign-key", default="y", metavar="KEY",
+                        help="Also run the same view realign when KEY is pressed in this terminal "
+                             "(T2; for hand tracking without controllers), e.g. y. Off by default")
     parser.add_argument("--view-only", action="store_true", help="Frozen scene/display check: no physics, DDS transport, or policy commands")
     parser.add_argument("--physics-hz", type=positive, default=200)
     parser.add_argument("--state-hz", dest="record_hz", type=positive, default=50,
@@ -259,7 +266,9 @@ def main(argv=None):
     parser.add_argument("--duration", type=positive, help="Stop after this many wall-clock seconds, including control preparation")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--record", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--record-dir", default="datasets/BlockPickNPlace.")
+    parser.add_argument("--record-dir", default=None,
+                        help="Recording folder (default: datasets/Drill for --scene gsr, "
+                             "datasets/BlockPickNPlace. otherwise)")
     parser.add_argument("--recording-folders", action=argparse.BooleanOptionalAction, default=True,
                         help="Store each recording and its MP4s together in a timestamped folder "
                              "(default on; --no-recording-folders writes HDF5 files directly in --record-dir)")
@@ -283,14 +292,29 @@ def main(argv=None):
     parser.add_argument("--ego-cam", action=argparse.BooleanOptionalAction, default=True,
                         help="Render and record the robot-view (ego) camera; --no-ego-cam with --side-cam "
                              "records only the side view. The PICO XR view is unaffected")
-    parser.add_argument("--scene", choices=("part3", "rt758"), default="part3",
-                        help="part3: Part3/Part1 workcell (default); rt758: RT758 RB-Y1 assembly workbench "
+    parser.add_argument("--scene", choices=("part3", "rt758", "gsr"), default="part3",
+                        help="gsr: GSR hex-drive wall task; part3: Part3/Part1 workcell (default); rt758: RT758 RB-Y1 assembly workbench "
                              "(tabletop, bin, ArUco jig, 5 peg/socket pairs) with the same G1 and SONIC control")
     parser.add_argument("--rt758-root", default="/root/workspace/RT758-RBY1-Assembly",
                         help="Cloned RT758-RBY1-Assembly repository (reads sim/blocks and sim/markers.json)")
     parser.add_argument("--foot-diag", action="store_true",
                         help="Diagnostic: log foot contact forces and foot height above the physics floor")
+    parser.add_argument("--hand", choices=("dex3", "inspire_ftp"), default="dex3",
+                        help="dex3: existing robot (default, unchanged); inspire_ftp: G1 with Inspire FTP hands "
+                             "(main_teleop_inspire_ftp.urdf; fingers held open, policy hand commands not applied)")
+    parser.add_argument("--dex3-retarget", action="store_true",
+                        help="--hand dex3 only: Dex3 fingers follow the T1 hand-tracking retarget "
+                             "(start_pico_sonic_teleop.sh --dex3-retarget, ZMQ 5559) when samples are fresh; "
+                             "policy hand command otherwise. Off by default")
     args = parser.parse_args(argv)
+    if args.record_dir is None:
+        args.record_dir = "datasets/Drill" if args.scene == "gsr" else "datasets/BlockPickNPlace."
+    if args.scene == "gsr" and not args.cpu_mujoco:
+        parser.error("--scene gsr requires --cpu-mujoco")
+    if args.dex3_retarget and args.hand != "dex3":
+        parser.error("--dex3-retarget requires --hand dex3")
+    # Read by native_collisions.restore_cpu_collision_data inside the solver factory.
+    os.environ["SONIC_HAND"] = args.hand
     args.device = args.device or ("cpu" if args.cpu_mujoco else "cuda:0")
     if args.cpu_mujoco and (args.device != "cpu" or args.foot_diag):
         parser.error("--cpu-mujoco requires CPU physics state and does not support --foot-diag")
@@ -363,6 +387,9 @@ def main(argv=None):
         env, cfg = build_environment(args)
         stack.callback(env.close)
         env.reset()
+        if args.scene == "gsr":
+            from .gsr_wall_drill.scene import DrillTask
+            env.drill_task = DrillTask(env)
         if not args.cpu_mujoco and not args.view_only:
             warm_gpu_physics(env, cfg.sim.dt, round(ratio))
         from ..sonic_isaac import perf_detail
@@ -378,6 +405,10 @@ def main(argv=None):
             stack.callback(bridge.close)
         else:
             bridge = None
+        if args.hand == "inspire_ftp":
+            from .inspire_hand import InspireIsaacAdapter as IsaacAdapter
+        elif args.dex3_retarget:
+            from .dex3_retarget_hand import Dex3RetargetIsaacAdapter as IsaacAdapter
         adapter = IsaacAdapter(env, command_timeout=args.command_timeout, bridge=bridge,
                                require_contact_sensors=not args.cpu_mujoco)
         stack.callback(adapter.close)
@@ -424,6 +455,13 @@ def main(argv=None):
         control = SessionControlServer(SIM_ENDPOINT)
         stack.callback(control.close)
         task_success = None
+        success_reason = "Part3 seated in Part1"
+        if args.scene == "gsr":
+            success_reason = "GSR wall screw seated"
+            if video is not None:
+                task_success = env.drill_task
+                # Screw resistance T0 etc. into each episode's attrs metadata_json (episode start).
+                video.episode_metadata = env.drill_task.on_episode_start
         if video is not None:
             episode_completions = episode_completion_socket(control.context, receive=False)
             stack.callback(episode_completions.close)
@@ -462,9 +500,10 @@ def main(argv=None):
             }[args.xr_anchor_rotation]
             print(f"[SONIC-XR] Anchor rotation mode={cfg.xr.anchor_rotation_mode.name}", flush=True)
             realign_button = None if args.xr_realign_button == "none" else args.xr_realign_button
+            realign_key = None if args.xr_realign_key in (None, "", "none") else args.xr_realign_key
             display = XRDisplay(cfg.xr, scene_height_m=args.xr_scene_height,
                                 view_right_m=args.xr_view_right, view_back_m=args.xr_view_back,
-                                realign_button=realign_button)
+                                realign_button=realign_button, realign_key=realign_key)
             stack.callback(display.close)
             print(f"[SONIC-XR] Scene height correction={args.xr_scene_height:+.3f} m "
                   "(viewpoint only)", flush=True)
@@ -472,6 +511,9 @@ def main(argv=None):
                   f"back={args.xr_view_back:+.3f} m (viewpoint only, turns with robot)", flush=True)
             print(f"[SONIC-XR] Realign view button={args.xr_realign_button.upper()} "
                   "(press alone, release: view faces robot heading, offset restored)", flush=True)
+            if realign_key is not None:
+                print(f"[SONIC-XR] Realign view key='{display.realign_key}' in this terminal "
+                      f"({'on' if display.realign_key else 'off: stdin is not a TTY'})", flush=True)
         # Kit installs its own handlers during startup; register ours afterward.
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
@@ -557,7 +599,10 @@ def main(argv=None):
                                 reset_status = f"{label}\nSaving and resetting..."
                             elif command == "ready":
                                 completed_outcome = None
-                                reset_status = f"{label}: episode saved\nPress Play for a new episode"
+                                # T1 manager re-arms Play after an automatic reset (SONIC_AUTO_PLAY_AFTER_COMPLETION).
+                                reset_status = (f"{label}: episode saved\nNext episode starting"
+                                                if os.environ.get("SONIC_AUTO_PLAY_AFTER_COMPLETION", "0").strip() == "1"
+                                                else f"{label}: episode saved\nPress Play for a new episode")
                         elif command == "ready" and video is not None and getattr(video, "last_saved_frames", 0):
                             reset_status = (f"Episode saved ({video.last_saved_frames} frames)\n"
                                             "Press Play for a new episode")
@@ -583,7 +628,8 @@ def main(argv=None):
                         else:
                             print("[SONIC-VIDEO] 새로 저장할 프레임 없음 (이미 저장됐거나 Play 후 녹화된 프레임 없음)", flush=True)
                     reset_scene(env, adapter, startup)
-                    if task_success is not None:
+                    # The GSR drill task is reset in reset_scene(); a second reset would draw T0 again.
+                    if task_success is not None and task_success is not getattr(env, "drill_task", None):
                         task_success.reset()
                     if display is not None:
                         display.reset()
@@ -680,7 +726,7 @@ def main(argv=None):
                                   wall_time_ns=frame_wall_ns, monotonic_time_ns=frame_monotonic_ns)
                     image_get_ms, hdf5_write_ms = video.last_timing_ms
                     if task_success is not None and task_success.update(sim_time):
-                        completed_outcome, reason = "success", "Part3 seated in Part1"
+                        completed_outcome, reason = "success", success_reason
                     elif args.episode_timeout_wall_s is not None and episode_wall_s >= args.episode_timeout_wall_s:
                         completed_outcome, reason = "failure", "time_limit_wall"
                     elif args.episode_timeout_s is not None and sim_time + 1e-9 >= args.episode_timeout_s:
@@ -694,7 +740,7 @@ def main(argv=None):
                         smpl_subscriber.reset()
                         video.finish_episode(completed_outcome, reason)
                         completion_report_pending = True
-                        label = "Part3 seated: success" if completed_outcome == "success" else "Time limit"
+                        label = (reason + ": success") if completed_outcome == "success" else "Time limit"
                         reset_status = f"{label}\nSaving and resetting..."
                         print(f"[SONIC-VIDEO] Episode {completed_outcome} ({reason}) at {sim_time:.3f}s: "
                               f"HDF5 finalized: {video.path}", flush=True)

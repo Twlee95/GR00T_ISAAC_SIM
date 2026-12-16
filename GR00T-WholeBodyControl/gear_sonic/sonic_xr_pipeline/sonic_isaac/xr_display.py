@@ -71,7 +71,7 @@ def _yaw_of_xyzw(x, y, z, w):
 
 class XRDisplay:
     def __init__(self, xr_cfg, *, scene_height_m=0.15, view_right_m=0.0, view_back_m=0.0,
-                 realign_button=None):
+                 realign_button=None, realign_key=None):
         self.xr_cfg = with_scene_height(xr_cfg, scene_height_m)
         self.scene_height_m = float(scene_height_m)
         self.baseline_anchor_pos = tuple(float(value) for value in xr_cfg.anchor_pos)
@@ -85,6 +85,19 @@ class XRDisplay:
         if realign_button is not None and realign_button not in REALIGN_BUTTONS:
             raise ValueError(f"XR realign button must be one of {sorted(REALIGN_BUTTONS)}")
         self.realign_button = realign_button
+        # Terminal key (hand tracking, no controller): pressing it in this process's terminal
+        # (T2) runs the same realign as the button. gear_sonic/utils/teleop/key_clutch.py.
+        self.realign_key = None
+        self._realign_keys = None
+        if realign_key is not None:
+            from gear_sonic.utils.teleop.key_clutch import TerminalKeys
+
+            key = str(realign_key).strip().lower()
+            if len(key) != 1:
+                raise ValueError(f"XR realign key must be one character, got {realign_key!r}")
+            self._realign_keys = TerminalKeys({"realign": key})
+            if self._realign_keys.active:
+                self.realign_key = key
 
         import carb.settings
         from isaaclab_teleop.xr_anchor_manager import XrAnchorManager
@@ -97,7 +110,7 @@ class XRDisplay:
         # Same headless activation used by Isaac Lab's TeleopSessionLifecycle.
         self.previous_enabled = self.settings.get("/xr/profile/ar/enabled")
         self.settings.set("/xr/profile/ar/enabled", True)
-        if any(self.view_offset_m) or self.realign_button is not None:
+        if any(self.view_offset_m) or self.realign_button is not None or self.realign_key is not None:
             self._install_view_offset()
         self.anchor.reset()
 
@@ -270,9 +283,13 @@ class XRDisplay:
             if pose is not None:
                 yaw, pelvis_xy = pose
                 self.robot_yaw_rad = yaw
-                if self.realign_button is not None:
+                if self.realign_button is not None or self.realign_key is not None:
                     try:
-                        if realign_pressed():
+                        button_fired = self.realign_button is not None and realign_pressed()
+                        key_fired = self.realign_key is not None and self._realign_keys.pop("realign")
+                        if key_fired:
+                            print(f"[SONIC-XR] Realign key '{self.realign_key}' pressed", flush=True)
+                        if button_fired or key_fired:
                             self._realign_error = realign(yaw, pelvis_xy)
                             if self._realign_error:
                                 print(f"[SONIC-XR] Realign skipped: {self._realign_error}", flush=True)
@@ -302,6 +319,7 @@ class XRDisplay:
                                                     else round(math.degrees(self.robot_yaw_rad), 1)),
                                   "yaw_read_error": getattr(self, "_yaw_read_error", None)},
                 "realign": {"button": self.realign_button,
+                            "key": self.realign_key,
                             "count": getattr(self, "realign_count", 0),
                             "extra_yaw_deg": round(math.degrees(getattr(self, "extra_yaw_rad", 0.0)), 1),
                             "last": getattr(self, "realign_last", None),

@@ -145,6 +145,9 @@ THUMB0_RATE = float(os.environ.get("SONIC_THUMB0_RATE", "1.0"))  # [rad/s] at fu
 # release (toggle on the press edge). Isaac Teleop reports no menu button (get_controller_inputs
 # returns False), so the official left-menu hold is unreachable there. SONIC_CLUTCH=0 disables it.
 CLUTCH_ON_RIGHT_STICK = os.environ.get("SONIC_CLUTCH", "1") != "0"
+# SONIC_START_VR3PT=1 (standalone_teleop.py --start-vr3pt): GUI Play enters PLANNER_VR_3PT
+# (upper body follows the 3-point pose, lower body planner IDLE without sticks) instead of POSE.
+START_VR3PT = os.environ.get("SONIC_START_VR3PT", "") == "1"
 
 
 ### Parse 3 point pose from SMPL
@@ -2063,6 +2066,17 @@ class PlannerStreamer:
                     vr_3pt_pose = self.three_point.process_smpl_pose(sample["body_poses_np"])
                     vr_3pt_position = (vr_3pt_pose[:, :3].flatten()).tolist()
                     vr_3pt_orientation = vr_3pt_pose[:, 3:].flatten().tolist()
+                    if os.environ.get("SONIC_VR3PT_DEBUG", "") == "1":
+                        _now = time.monotonic()
+                        if _now - getattr(self, "_vr3pt_dbg_t", 0.0) >= 1.0:
+                            self._vr3pt_dbg_t = _now
+                            _raw = np.asarray(sample["body_poses_np"])
+                            print(
+                                "[VR3PT-DEBUG] sent pos L/R/neck="
+                                + str(np.round(vr_3pt_pose[:, :3], 3).tolist())
+                                + " raw_body_shape=" + str(_raw.shape)
+                                + " raw_spread_m=" + str(round(float(np.linalg.norm(_raw[:, :3] - _raw[0, :3], axis=1).max()), 3))
+                            )
 
                 # Compute hand joints from trigger/grip inputs so operator can
                 # control hand open/close while in VR 3PT mode
@@ -2200,6 +2214,7 @@ def run_pico_manager(
     # SONIC_REAL_ROBOT=1: no Isaac simulator to arm, so use the official
     # controller flow (A+B+X+Y start/stop, A+X mode) for Isaac Teleop input too.
     real_robot = os.environ.get("SONIC_REAL_ROBOT", "").strip() == "1"
+    AUTO_PLAY_AFTER_COMPLETION = os.environ.get("SONIC_AUTO_PLAY_AFTER_COMPLETION", "0").strip() == "1"
     gui_control = isinstance(reader, _ISAAC_TELEOP_READERS) and not real_robot
     record_gui = real_robot and isinstance(reader, _ISAAC_TELEOP_READERS)
     record_play = record_reset = 0
@@ -2218,10 +2233,20 @@ def run_pico_manager(
             simulator_playback.pause()
         except RuntimeError as exc:
             print(f"[Manager] Simulator not ready yet; new GUI Play will be required: {exc}", flush=True)
+        if START_VR3PT:
+            print("[Manager] --start-vr3pt: GUI Play starts PLANNER_VR_3PT (upper body 3-point, "
+                  "lower body planner IDLE) instead of POSE", flush=True)
         print("Manager controls: GUI Play=start full-body POSE, GUI Stop=stop policy; A+X=toggle mode; "
               f"right stick click=clutch on/off ({'on' if CLUTCH_ON_RIGHT_STICK else 'off'})")
     else:
         print("Manager controls: A+X=toggle mode, A+B+X+Y=start/stop policy")
+    # Terminal keys (hand tracking, no controller), gear_sonic/utils/teleop/key_clutch.py:
+    #   SONIC_CLUTCH_KEY (--key-clutch): each press acts as one right-stick click (POSE_PAUSE).
+    #   SONIC_VR3PT_KEY (--key-vr3pt): POSE <-> PLANNER_VR_3PT toggle.
+    term_keys = None
+    if isinstance(reader, _ISAAC_TELEOP_READERS):
+        from gear_sonic.utils.teleop.key_clutch import make_terminal_keys
+        term_keys = make_terminal_keys(clutch_allowed=CLUTCH_ON_RIGHT_STICK)
     current_mode = StreamMode.OFF
     # Track which mode VR_3PT was entered from, so left_axis_click returns to it.
     # Will be either PLANNER or PLANNER_FROZEN_UPPER_BODY.
@@ -2230,6 +2255,7 @@ def run_pico_manager(
     pause_return_mode = StreamMode.POSE
     # What engaged the clutch: "menu" (official left-menu hold) or "click" (right stick toggle).
     pause_source = "click"
+    vr3pt_clutched = False
     prev_toggle_dc = False
     prev_toggle_da = False
     last_gui_start_sent = float("-inf")
@@ -2300,10 +2326,25 @@ def run_pico_manager(
                             reset_session(before_ready=reader.get_control_commands)
                             # A manual Reset may already have handled a simultaneous success.
                             poll_episode_completion(episode_completions)
-                            print(f"[Manager] {reset_label} complete: press Play to start a fresh POSE session",
-                                  flush=True)
+                            # After an automatic (success / time-limit) reset the web client still shows
+                            # "Running". Tell it the session stopped so its Play button is enabled again
+                            # (teleop_state message, handled by the patched client in /share/xr_client).
+                            # SONIC_AUTO_PLAY_AFTER_COMPLETION=1 instead re-arms Play automatically.
+                            if completed_episode is not None and not AUTO_PLAY_AFTER_COMPLETION \
+                                    and hasattr(reader, "send_gui_state"):
+                                reader.send_gui_state("stopped")
+                            if completed_episode is not None and AUTO_PLAY_AFTER_COMPLETION:
+                                gui_start, gui_stop = True, False
+                                simulator_playback.request_play()
+                                print(f"[Manager] {reset_label} complete: next episode starts automatically "
+                                      "(GUI still shows running; GUI Reset/Stop work as usual)", flush=True)
+                            else:
+                                print(f"[Manager] {reset_label} complete: press Play to start a fresh POSE session",
+                                      flush=True)
                         except Exception as exc:
                             print(f"[Manager] {reset_label} reset failed: {exc}; control remains OFF", flush=True)
+                            if completed_episode is not None and hasattr(reader, "send_gui_state"):
+                                reader.send_gui_state("stopped")
                         break
                 if gui_start:
                     pose_streamer.begin_gui_play()
@@ -2317,6 +2358,23 @@ def run_pico_manager(
             # (one click engages, the next click releases).
             clutch_click = (CLUTCH_ON_RIGHT_STICK and isinstance(reader, _ISAAC_TELEOP_READERS)
                             and right_axis_click and not prev_right_axis_click)
+            vr3pt_key = False
+            if term_keys is not None:
+                if term_keys.pop("clutch"):
+                    if (
+                        current_mode in (StreamMode.POSE, StreamMode.MANIPULATION, StreamMode.POSE_PAUSE, StreamMode.PLANNER_VR_3PT)
+                        or (current_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY and vr3pt_clutched)
+                    ):
+                        clutch_click = True
+                    else:
+                        print(f"[CLUTCH] '{term_keys.key('clutch')}' ignored: clutch works only in "
+                              f"POSE/MANIPULATION/PLANNER_VR_3PT (now {current_mode.name})", flush=True)
+                if term_keys.pop("vr3pt"):
+                    if current_mode in (StreamMode.POSE, StreamMode.PLANNER_VR_3PT):
+                        vr3pt_key = True
+                    else:
+                        print(f"[VR3PT] '{term_keys.key('vr3pt')}' ignored: toggles only POSE <-> "
+                              f"PLANNER_VR_3PT (now {current_mode.name})", flush=True)
 
             # Rising edge: A+X pressed together -> toggle POSE/PLANNER mode
             ax_pressed = (a_pressed) and (x_pressed)
@@ -2332,13 +2390,16 @@ def run_pico_manager(
             start_combo = not gui_control and a_pressed and b_pressed and x_pressed and y_pressed
 
             new_mode = current_mode
+            # --start-vr3pt: GUI Play targets PLANNER_VR_3PT instead of POSE.
+            gui_play_mode = (StreamMode.PLANNER_VR_3PT if gui_control and START_VR3PT
+                             else StreamMode.POSE)
             if gui_stop:
                 new_mode = StreamMode.OFF
             elif gui_start and current_mode != StreamMode.OFF:
-                new_mode = StreamMode.POSE
+                new_mode = gui_play_mode
             elif current_mode == StreamMode.OFF:
                 if gui_start or (start_combo and not prev_start_combo):
-                    new_mode = StreamMode.POSE if gui_control else StreamMode.PLANNER
+                    new_mode = gui_play_mode if gui_control else StreamMode.PLANNER
                     if not gui_control:
                         # XRT calibrates from its current sample. GUI Play uses
                         # the first independently validated pose after Play.
@@ -2370,6 +2431,8 @@ def run_pico_manager(
                     new_mode = StreamMode.POSE_PAUSE
                     pause_return_mode = StreamMode.POSE
                     pause_source = "click" if clutch_click else "menu"
+                elif vr3pt_key:
+                    new_mode = StreamMode.PLANNER_VR_3PT  # terminal key: POSE -> VR_3PT directly
 
             elif current_mode == StreamMode.MANIPULATION:
                 if start_combo and not prev_start_combo:
@@ -2387,7 +2450,7 @@ def run_pico_manager(
                     new_mode = StreamMode.OFF
                 elif by_pressed and not prev_by_pressed:
                     new_mode = StreamMode.POSE
-                elif left_axis_click and not prev_left_axis_click:
+                elif (left_axis_click and not prev_left_axis_click) or (vr3pt_clutched and clutch_click):
                     new_mode = StreamMode.PLANNER_VR_3PT
 
             elif current_mode == StreamMode.POSE_PAUSE:
@@ -2409,6 +2472,11 @@ def run_pico_manager(
                     new_mode = StreamMode.POSE
                 elif by_pressed and not prev_by_pressed:
                     new_mode = StreamMode.POSE
+                elif vr3pt_key:
+                    new_mode = StreamMode.POSE  # terminal key: VR_3PT -> POSE (same as A+X exit)
+                elif clutch_click:
+                    new_mode = StreamMode.PLANNER_FROZEN_UPPER_BODY
+                    vr3pt_clutched = True
 
             # Handle mode transitions before running loop
             if new_mode != current_mode:
@@ -2422,13 +2490,24 @@ def run_pico_manager(
                 if manipulation != pose_streamer.manipulation:
                     pose_streamer.set_manipulation(manipulation)
                 if new_mode == StreamMode.POSE_PAUSE:
-                    print("[CLUTCH] 잡음: 직전 자세 유지, 자세 전송 멈춤 (오른쪽 스틱 한 번 더 클릭하면 해제)", flush=True)
+                    release_hint = "오른쪽 스틱 한 번 더 클릭하면 해제"
+                    if term_keys is not None and term_keys.active and term_keys.key("clutch"):
+                        release_hint += f" / T1에서 '{term_keys.key('clutch')}' 한 번 더 누르면 해제"
+                    print(f"[CLUTCH] 잡음: 직전 자세 유지, 자세 전송 멈춤 ({release_hint})", flush=True)
                 elif current_mode == StreamMode.POSE_PAUSE:
                     print(f"[CLUTCH] 놓음: {new_mode.name} 복귀, 착용자 현재 자세로 이어짐", flush=True)
 
-                # Track parent when entering VR_3PT
-                if new_mode == StreamMode.PLANNER_VR_3PT:
-                    vr3pt_parent_mode = current_mode
+                if new_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY and vr3pt_clutched:
+                    print("[CLUTCH] 잡음: VR_3PT 상체 고정 (FROZEN), 'r' 한 번 더 누르면 해제", flush=True)
+                elif current_mode == StreamMode.PLANNER_FROZEN_UPPER_BODY and vr3pt_clutched:
+                    if new_mode == StreamMode.PLANNER_VR_3PT:
+                        print("[CLUTCH] 놓음: PLANNER_VR_3PT 복귀, 현재 자세로 재보정", flush=True)
+                    vr3pt_clutched = False
+
+                # Track parent when entering VR_3PT (preserve parent across clutch release)
+                if new_mode == StreamMode.PLANNER_VR_3PT and current_mode != StreamMode.PLANNER_FROZEN_UPPER_BODY:
+                    # --start-vr3pt enters from OFF: return to POSE, not OFF, on left stick click.
+                    vr3pt_parent_mode = StreamMode.POSE if current_mode == StreamMode.OFF else current_mode
                     print(f"[Manager] VR_3PT parent: {vr3pt_parent_mode.name}")
 
                 if new_mode == StreamMode.POSE and current_mode not in (StreamMode.MANIPULATION, StreamMode.POSE_PAUSE):
@@ -2446,6 +2525,10 @@ def run_pico_manager(
                     # (the old targets are stale after VR_3PT moved the arms)
                     planner_streamer.save_upper_body_position_target()
                 elif new_mode == StreamMode.PLANNER_VR_3PT:
+                    if current_mode not in (StreamMode.PLANNER, StreamMode.PLANNER_FROZEN_UPPER_BODY):
+                        # Terminal key (from POSE) or --start-vr3pt GUI Play (from OFF/POSE)
+                        # skips PLANNER: do the PLANNER-entry yaw reset the controller path gets.
+                        planner_streamer.reset_yaw()
                     # Recalibrate VR tracking against the robot's actual current pose
                     # (read via g1_debug feedback + FK) to prevent sudden jumps
                     planner_streamer.recalibrate_for_vr3pt()

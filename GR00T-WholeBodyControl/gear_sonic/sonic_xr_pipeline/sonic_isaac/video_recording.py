@@ -39,6 +39,9 @@ class SimulationVideoRecorder:
         self.buffer_frames = buffer_frames
         self._pending = []
         self.last_flush = None
+        # Per-episode metadata (episode attrs metadata_json), read when an episode starts.
+        # Callable or mapping; e.g. the GSR drill task's screw resistance T0.
+        self.episode_metadata = None
         self._exported = set()
         self._new_file()
 
@@ -59,6 +62,9 @@ class SimulationVideoRecorder:
         images = {}
         for key, name in self.cameras.items():
             image = to_numpy(env.scene[name].data.output["rgb"])[0, ..., :3]
+            if name == "robot_pov_cam":  # D435 colour stream: centre 4:3 crop + downscale
+                from ..robot_dataset_capture import d435_stream_frame
+                image = d435_stream_frame(image)
             if image.ndim != 3 or image.shape[-1] != 3 or image.dtype.name != "uint8":
                 raise RuntimeError(f"Invalid RGB frame from {name}: {image.shape}, {image.dtype}")
             images[key] = image
@@ -67,7 +73,8 @@ class SimulationVideoRecorder:
         if self.recorder.closed:
             self._new_file()
         if self.recorder.active_episode is None:
-            self.recorder.start_episode()
+            metadata = self.episode_metadata() if callable(self.episode_metadata) else self.episode_metadata
+            self.recorder.start_episode(metadata)
         frame = {
             "simulation_time": sim_time,
             "wall_time_ns": time.time_ns() if wall_time_ns is None else wall_time_ns,

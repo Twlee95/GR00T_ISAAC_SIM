@@ -37,9 +37,25 @@ def health() -> dict:
                         result["proxy_http_status"] = response.readline(512).decode("ascii", errors="replace").strip()
         except (OSError, ssl.SSLError) as exc:
             result["tls_error"] = str(exc)
+    if result["proxy_tls_48322"]:
+        result["client_http_status"] = _client_status()
     result["ready_for_browser"] = result["runtime_tcp_49100"] and result["proxy_tls_48322"]
     result["note"] = "Local gateway health only; does not prove a headset is connected."
     return result
+
+
+def _client_status() -> str:
+    """HTTP status line of the locally hosted web client (/client/) on 48322."""
+    try:
+        context = ssl.create_default_context(cafile=str(CERT))
+        context.check_hostname = False
+        with socket.create_connection(("127.0.0.1", 48322), timeout=2) as sock:
+            with context.wrap_socket(sock, server_hostname="localhost") as tls:
+                tls.sendall(b"GET /client/ HTTP/1.1\r\nHost: localhost:48322\r\nConnection: close\r\n\r\n")
+                with tls.makefile("rb") as response:
+                    return response.readline(512).decode("ascii", errors="replace").strip()
+    except (OSError, ssl.SSLError) as exc:
+        return f"error: {exc}"
 
 
 def validate_reuse(report: dict, *, repair_command="bash start_pico_sonic_isaac.sh --repair-cloudxr-proxy") -> None:
@@ -78,11 +94,14 @@ async def repair_proxy() -> None:
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, request_stop)
-    print("[CLOUDXR] Restoring TLS proxy 48322 -> 127.0.0.1:49100 with the existing certificate.", flush=True)
+    from gear_sonic.utils.teleop.isaac_teleop_client import host_xr_client
+    host_client = host_xr_client()
+    print("[CLOUDXR] Restoring TLS proxy 48322 -> 127.0.0.1:49100 with the existing certificate"
+          + (" (+ patched web client at /client/)." if host_client else "."), flush=True)
     print("[CLOUDXR] Foreground proxy: keep this terminal open. Ctrl+C stops ONLY this proxy.", flush=True)
     try:
         await run(log_file_path=None, stop_future=stop, backend_host="127.0.0.1",
-                  backend_port=49100, proxy_port=48322)
+                  backend_port=49100, proxy_port=48322, host_client=host_client)
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)

@@ -18,9 +18,13 @@
  *
  * ## Smoothing
  *
- * Each `writeOnce()` call clamps the per-joint position delta to
- * `MAX_DELTA_Q = 0.25` rad relative to the last known state, preventing
- * sudden jumps.
+ * The published target moves toward the requested target at most
+ * `close_rate` rad/s in the closing direction (away from the open pose q=0);
+ * opening is not rate limited. Unlike SONIC's original clamp of 0.25 rad
+ * against the measured state (which capped a blocked finger at
+ * kp x 0.25 = 0.375 N*m), the target itself keeps advancing, so a blocked
+ * finger's PD torque can rise to the joint effort limit (1.4 N*m, thumb_0
+ * 2.45 N*m). Default 2.0 rad/s; override with SONIC_DEX3_CLOSE_RATE.
  *
  * ## DDS Topics
  *
@@ -33,8 +37,12 @@
 #ifndef DEX3_HANDS_HPP
 #define DEX3_HANDS_HPP
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -115,84 +123,8 @@ public:
     // Perform one publish tick; call this at your own cadence from the main class/thread.
     void writeOnce()
     {
-        constexpr double MAX_DELTA_Q = 0.25;
-        // Use runtime adjustable max_close_ratio_ instead of constexpr
-
-        // Left hand publish with smoothing
-        {
-            const auto cmdPtr = left_.cmd_buffer.GetDataWithTime().data;
-            const auto statePtr = left_.state_buffer.GetDataWithTime().data;
-            
-            if (left_.publisher && cmdPtr)
-            {
-                // Create a copy to apply clipping and smoothing
-                unitree_hg::msg::dds_::HandCmd_ smoothedCmd = *cmdPtr;
-                
-                // Clip desired positions to prevent closing beyond max_close_ratio_
-                // This applies to ALL joints including thumb (0-2)
-                for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
-                {
-                    double desired_q = cmdPtr->motor_cmd()[i].q();
-                    desired_q = clipToMaxOpen(desired_q, MAX_LIMITS_LEFT[i], MIN_LIMITS_LEFT[i], max_close_ratio_);
-                    smoothedCmd.motor_cmd()[i].q(desired_q);
-                }
-                
-                // If we have state feedback, clamp the delta
-                if (statePtr && static_cast<int>(statePtr->motor_state().size()) == DEX3_MOTOR_MAX)
-                {
-                    for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
-                    {
-                        const double current_q = statePtr->motor_state()[i].q();
-                        const double desired_q = smoothedCmd.motor_cmd()[i].q();
-                        const double delta = desired_q - current_q;
-                        
-                        // Clamp delta to [-MAX_DELTA_Q, +MAX_DELTA_Q]
-                        const double clamped_delta = std::max(-MAX_DELTA_Q, std::min(MAX_DELTA_Q, delta));
-                        smoothedCmd.motor_cmd()[i].q(current_q + clamped_delta);
-                    }
-                }
-                
-                left_.publisher->Write(smoothedCmd);
-            }
-        }
-
-        // Right hand publish with smoothing
-        {
-            const auto cmdPtr = right_.cmd_buffer.GetDataWithTime().data;
-            const auto statePtr = right_.state_buffer.GetDataWithTime().data;
-            
-            if (right_.publisher && cmdPtr)
-            {
-                // Create a copy to apply clipping and smoothing
-                unitree_hg::msg::dds_::HandCmd_ smoothedCmd = *cmdPtr;
-                
-                // Clip desired positions to prevent closing beyond max_close_ratio_
-                // This applies to ALL joints including thumb (0-2)
-                for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
-                {
-                    double desired_q = cmdPtr->motor_cmd()[i].q();
-                    desired_q = clipToMaxOpen(desired_q, MAX_LIMITS_RIGHT[i], MIN_LIMITS_RIGHT[i], max_close_ratio_);
-                    smoothedCmd.motor_cmd()[i].q(desired_q);
-                }
-                
-                // If we have state feedback, clamp the delta
-                if (statePtr && static_cast<int>(statePtr->motor_state().size()) == DEX3_MOTOR_MAX)
-                {
-                    for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
-                    {
-                        const double current_q = statePtr->motor_state()[i].q();
-                        const double desired_q = smoothedCmd.motor_cmd()[i].q();
-                        const double delta = desired_q - current_q;
-                        
-                        // Clamp delta to [-MAX_DELTA_Q, +MAX_DELTA_Q]
-                        const double clamped_delta = std::max(-MAX_DELTA_Q, std::min(MAX_DELTA_Q, delta));
-                        smoothedCmd.motor_cmd()[i].q(current_q + clamped_delta);
-                    }
-                }
-                
-                right_.publisher->Write(smoothedCmd);
-            }
-        }
+        publishHand(left_, MAX_LIMITS_LEFT, MIN_LIMITS_LEFT);
+        publishHand(right_, MAX_LIMITS_RIGHT, MIN_LIMITS_RIGHT);
     }
 
     // Returns a snapshot of the latest state for the requested hand.
@@ -382,7 +314,66 @@ private:
 
         DataBuffer<unitree_hg::msg::dds_::HandState_> state_buffer;
         DataBuffer<unitree_hg::msg::dds_::HandCmd_> cmd_buffer;
+
+        // Rate-limited target actually published (closing direction only).
+        bool target_initialized = false;
+        std::array<double, DEX3_MOTOR_MAX> target_q{};
+        std::chrono::steady_clock::time_point target_time{};
     };
+
+    static double closeRate()
+    {
+        static const double rate = [] {
+            const char *text = std::getenv("SONIC_DEX3_CLOSE_RATE");
+            char *end = nullptr;
+            const double value = text ? std::strtod(text, &end) : 0.0;
+            const double chosen = (text && end != text && std::isfinite(value) && value > 0.0) ? value : 2.0;
+            std::cout << "[Dex3Hands] closing rate limit " << chosen << " rad/s (opening unlimited)" << std::endl;
+            return chosen;
+        }();
+        return rate;
+    }
+
+    void publishHand(HandCtx &ctx, const std::array<double, DEX3_MOTOR_MAX> &maxLims,
+                     const std::array<double, DEX3_MOTOR_MAX> &minLims)
+    {
+        const auto cmdPtr = ctx.cmd_buffer.GetDataWithTime().data;
+        if (!ctx.publisher || !cmdPtr)
+        {
+            return;
+        }
+        unitree_hg::msg::dds_::HandCmd_ smoothedCmd = *cmdPtr;
+        const auto now = std::chrono::steady_clock::now();
+        if (!ctx.target_initialized)
+        {
+            // Start from the measured fingers when available, else the open pose.
+            const auto statePtr = ctx.state_buffer.GetDataWithTime().data;
+            const bool has_state = statePtr && static_cast<int>(statePtr->motor_state().size()) == DEX3_MOTOR_MAX;
+            for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
+            {
+                ctx.target_q[i] = has_state ? statePtr->motor_state()[i].q() : 0.0;
+            }
+            ctx.target_time = now;
+            ctx.target_initialized = true;
+        }
+        // Bound the step after scheduling stalls.
+        const double dt = std::min(std::chrono::duration<double>(now - ctx.target_time).count(), 0.05);
+        ctx.target_time = now;
+        const double max_step = closeRate() * dt;
+        for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
+        {
+            // Clip desired positions to prevent closing beyond max_close_ratio_ (all joints incl. thumb).
+            const double desired = clipToMaxOpen(cmdPtr->motor_cmd()[i].q(), maxLims[i], minLims[i], max_close_ratio_);
+            double step = desired - ctx.target_q[i];
+            if (std::abs(desired) > std::abs(ctx.target_q[i]))
+            {
+                step = std::max(-max_step, std::min(max_step, step));
+            }
+            ctx.target_q[i] += step;
+            smoothedCmd.motor_cmd()[i].q(ctx.target_q[i]);
+        }
+        ctx.publisher->Write(smoothedCmd);
+    }
 
     static void sizeCommand(unitree_hg::msg::dds_::HandCmd_ &cmd)
     {

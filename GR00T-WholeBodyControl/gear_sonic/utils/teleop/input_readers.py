@@ -385,6 +385,14 @@ class IsaacTeleopReader:
         self._disconnected = threading.Event()
         self._debug_controllers = os.environ.get("SONIC_DEBUG_CONTROLLERS", "0") == "1"
         self._next_controller_report = 0.0
+        # Opt-in (start_pico_sonic_teleop.sh --inspire-retarget): hand tracking -> Inspire FTP
+        # joints via dex-retargeting, published on ZMQ 5558 for T2 --hand inspire_ftp. None otherwise.
+        from gear_sonic.utils.teleop.inspire_retarget import make_publisher
+        self._inspire = make_publisher()
+        # Opt-in (start_pico_sonic_teleop.sh --dex3-retarget): hand tracking -> Dex3-1 joints,
+        # ZMQ 5559 for T2 --dex3-retarget (gear_sonic/utils/teleop/dex3_retarget.py). None otherwise.
+        from gear_sonic.utils.teleop.dex3_retarget import make_publisher as make_dex3_publisher
+        self._dex3 = make_dex3_publisher()
 
     def start(self) -> None:
         self._client.start_streaming()
@@ -395,6 +403,10 @@ class IsaacTeleopReader:
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=1.0)
+        if self._inspire is not None:
+            self._inspire.close()
+        if self._dex3 is not None:
+            self._dex3.close()
         try:
             self._client.close()
         except Exception:
@@ -450,6 +462,10 @@ class IsaacTeleopReader:
 
     def get_control_commands(self) -> list[str]:
         return self._client.get_control_commands()
+
+    def send_gui_state(self, state: str) -> None:
+        """Set the web client's Play state ("stopped" -> Play enabled; patched client only)."""
+        self._client.send_gui_message({"type": "teleop_state", "message": {"state": state}})
 
     @property
     def disconnected(self) -> bool:
@@ -536,6 +552,10 @@ class IsaacTeleopReader:
                 self._latest_controller = controller
             tracked = raw or {}
             body_poses = _body_data_to_24x7(tracked.get("full_body"))
+            if self._inspire is not None:
+                self._inspire.update(raw)
+            if self._dex3 is not None:
+                self._dex3.update(raw)
             if _TRACK_DIAG.ACTIVE is not None:
                 _TRACK_DIAG.ACTIVE.observe(raw, body_poses)
             sample = self._store_body_sample(

@@ -259,13 +259,17 @@ def _filter_socket_table_contacts(model, names):
 
 
 def restore_cpu_collision_data(model):
+    # --hand inspire_ftp (standalone_sim sets SONIC_HAND): Inspire hand geoms instead of Dex3.
+    if os.environ.get("SONIC_HAND", "dex3") == "inspire_ftp":
+        from .inspire_hand import restore_inspire_cpu_collision_data
+        return restore_inspire_cpu_collision_data(model)
     names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or ""
              for geom in range(model.ngeom)]
     _set_hand_condim(model, names)
     # Newton syncs the native inertial frame after compiling the BVH (#3805).
     # RT758 blocks also have a COM offset and rotated principal axes.
     for body in {int(model.geom_bodyid[i]) for i, name in enumerate(names)
-                 if "/Object2/" in name or "/RT758_" in name} - {0}:
+                 if "/Object2/" in name or "/RT758_" in name or "/Drill/" in name or "/WallScrew/" in name} - {0}:
         _refit_body_bounds(model, body)
     _restore_hand_filters(model, names)
     _filter_socket_table_contacts(model, names)

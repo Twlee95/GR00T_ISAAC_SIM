@@ -5,10 +5,10 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/scripts/sonic_process_env.sh"
 # set SONIC_RENDER_MULTI_GPU=0 / SONIC_REPLICATOR_ASYNC=0 or pass --cpu-workers N to override.
 export SONIC_RENDER_MULTI_GPU="${SONIC_RENDER_MULTI_GPU:-1}"
 export SONIC_REPLICATOR_ASYNC="${SONIC_REPLICATOR_ASYNC:-1}"
-# Default run setup (user choice 2026-11-30): XR resolution 0.5, RTX Minimal (mode 3),
+# Default run setup: XR resolution 1.0, RTX Minimal (mode 3),
 # ambient light 1.0, CPU MuJoCo 1 worker thread. Pass -e VAR=... to override; set
 # SONIC_RT_RENDERMODE= (empty) to go back to the Real-Time 2.0 renderer.
-export SONIC_XR_RES_SCALE="${SONIC_XR_RES_SCALE-0.5}"
+export SONIC_XR_RES_SCALE="${SONIC_XR_RES_SCALE-1.0}"
 export SONIC_RT_RENDERMODE="${SONIC_RT_RENDERMODE-MinimalRendering}"
 export SONIC_RT_MINIMAL_MODE="${SONIC_RT_MINIMAL_MODE-3}"
 export SONIC_RT_AMBIENT="${SONIC_RT_AMBIENT-1.0}"

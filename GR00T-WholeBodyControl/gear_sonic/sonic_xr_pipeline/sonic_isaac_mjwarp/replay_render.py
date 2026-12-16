@@ -42,12 +42,16 @@ def parse_args(argv=None):
                              "--no-video-only also writes <input>_rendered.hdf5 with RGB")
     parser.add_argument("--output", help="Output HDF5 (default: <input>_rendered.hdf5)")
     parser.add_argument("--episodes", nargs="*", default=None, help="Episode names to render (default: all)")
-    parser.add_argument("--scene", choices=("part3", "rt758"), default="rt758")
+    parser.add_argument("--scene", choices=("part3", "rt758", "gsr"), default="rt758")
+    parser.add_argument("--hand", choices=("dex3", "inspire_ftp"), default="inspire_ftp")
     parser.add_argument("--rt758-root", default="/root/workspace/RT758-RBY1-Assembly")
     parser.add_argument("--physics-hz", type=float, default=200.0)
     parser.add_argument("--warmup-renders", type=int, default=8,
                         help="Extra renders of each episode's first frame before capture (not saved)")
     parser.add_argument("--export-mp4", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--align-wall", action=argparse.BooleanOptionalAction, default=True,
+                        help="--scene gsr: place the (unrecorded, static) wall planks around the recorded screw "
+                             "root, for recordings made before the wall was moved (default on)")
     parser.add_argument("--progress-every", type=int, default=100,
                         help="Print a progress line every N rendered frames (0: off)")
     args = parser.parse_args(argv)
@@ -66,6 +70,30 @@ def read_episode_states(episode):
     for kind, kind_group in episode["frames/scene_state"].items():
         for name, asset_group in kind_group.items():
             states.setdefault(kind, {})[name] = {key: asset_group[key][()] for key in asset_group}
+    return states
+
+
+# wall_screw joints in recordings made before the screw grid joints (offset_y / offset_z) were added
+# (frames/scene_state/articulation/wall_screw/joint_position columns: insertion [m], turn [rad]).
+OLD_SCREW_JOINTS = ("insertion", "turn")
+
+
+def match_joint_columns(states, env):
+    """Old 2-joint wall_screw states -> current joint order (grid offsets 0 = original screw position)."""
+    for name, components in states.get("articulation", {}).items():
+        names = list(env.scene[name].joint_names)
+        width = components["joint_position"].shape[1]
+        if width == len(names):
+            continue
+        if name != "wall_screw" or width != len(OLD_SCREW_JOINTS):
+            raise RuntimeError(f"{name}: recorded {width} joints, scene has {len(names)} {names}")
+        for key in ("joint_position", "joint_velocity"):
+            old = components[key]
+            new = np.zeros((old.shape[0], len(names)), dtype=old.dtype)
+            for column, joint in enumerate(OLD_SCREW_JOINTS):
+                new[:, names.index(joint)] = old[:, column]
+            components[key] = new
+        print(f"[REPLAY] wall_screw: recorded {OLD_SCREW_JOINTS} mapped to {names} (grid offsets 0)", flush=True)
     return states
 
 
@@ -128,13 +156,17 @@ def export_mp4(frames, fps, destination):
             writer.close()
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(temporary),
                         "-frames:v", "1", "-f", "null", "-"], check=True, capture_output=True, timeout=30)
+        # NamedTemporaryFile creates the file 0600 (mkstemp); make the MP4 readable by host users.
+        temporary.chmod(0o644)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
 
 
 def render_episode(env, camera, episode, count, fps, args, to_numpy, render_frozen_scene):
-    states = read_episode_states(episode)
+    from ..robot_dataset_capture import d435_stream_frame
+
+    states = match_joint_columns(read_episode_states(episode), env)
     recorded_q = episode["frames/obs/robot_learning/joint_pos"][()]
     start = time.monotonic()
     max_joint_error = 0.0
@@ -145,7 +177,8 @@ def render_episode(env, camera, episode, count, fps, args, to_numpy, render_froz
         for _ in range(args.warmup_renders if index == 0 else 0):
             render_frozen_scene(env.sim)
         env.sim.render()
-        image = to_numpy(camera.data.output["rgb"])[0, ..., :3]
+        # D435 colour stream: centre 4:3 of the rendered 16:9 frame, downscaled (robot_dataset_capture).
+        image = d435_stream_frame(to_numpy(camera.data.output["rgb"])[0, ..., :3])
         max_joint_error = max(max_joint_error, float(np.max(np.abs(
             to_numpy(env.scene["robot"].data.joint_pos)[0] - recorded_q[index]))))
         yield image
@@ -178,6 +211,14 @@ def main(argv=None):
                 raise ValueError(f"{source}: no committed frames")
             if args.record_dir is not None:
                 names = [name for name in names if not has_video(source, name)]
+        recorded_screw_root = None
+        if args.scene == "gsr" and args.align_wall and names:
+            roots = [file["episodes"][name]["frames/scene_state/articulation/wall_screw/root_pose"][0, :3]
+                     for name in names]
+            recorded_screw_root = [float(v) for v in roots[0]]
+            if any(np.max(np.abs(root - roots[0])) > 1e-4 for root in roots):
+                raise ValueError(f"{source}: episodes have different wall_screw root positions; render them separately "
+                                 "with --episodes")
     fps = float(metadata["fps"])
     if "scene_state" not in metadata:
         raise RuntimeError("Input has no scene_state metadata; record with the updated standalone_sim")
@@ -194,9 +235,12 @@ def main(argv=None):
 
         env_args = SimpleNamespace(
             physics_hz=args.physics_hz, record_hz=fps, cpu_mujoco=True, device="cpu", seed=0,
-            scene=args.scene, rt758_root=args.rt758_root, record=True, ego_cam=True, side_cam=None,
-            cpu_workers=0,
+            scene=args.scene, rt758_root=args.rt758_root, hand=args.hand, record=True, ego_cam=True, side_cam=None,
+            cpu_workers=0, recorded_screw_root=recorded_screw_root,
         )
+        import os
+        import os
+        os.environ["SONIC_HAND"] = args.hand
         env, cfg = build_environment(env_args)
         stack.callback(env.close)
         env.reset()
@@ -219,6 +263,12 @@ def main(argv=None):
                     print(f"[REPLAY] {name}: no frames, skipped", flush=True)
                     continue
                 print(f"[REPLAY] {name}: rendering {count} frames from {source.name}", flush=True)
+                # Screw state comes from frames/scene_state (reset_to, no physics step); T0 is info only.
+                resistance = json.loads(episode.attrs.get("metadata_json", "{}")).get("gsr_screw_resistance")
+                if resistance is not None:
+                    print(f"[REPLAY] {name}: recorded screw resistance T0 {resistance['t0_nm']:.3f} Nm, "
+                          f"seating {resistance['at_seating_nm']:.3f} Nm, grid cell {resistance.get('screw_grid_cell')}",
+                          flush=True)
                 frames = render_episode(env, camera, episode, count, fps, args, to_numpy, render_frozen_scene)
                 if args.video_only:
                     destination = video_path(source, name)

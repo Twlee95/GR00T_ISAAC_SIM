@@ -164,6 +164,8 @@ MJ_IMPRATIO = float(os.environ.get("SONIC_MJ_IMPRATIO", "5"))
 class MJWarpSonicDemoG1EnvCfg(SonicDemoG1EnvCfg):
     """SONIC workcell with Part3 and MuJoCo dynamics."""
 
+    use_part3_layout: bool = True
+
     def __post_init__(self):
         super().__post_init__()
         self.sim.physics = NewtonCfg(
@@ -190,7 +192,15 @@ class MJWarpSonicDemoG1EnvCfg(SonicDemoG1EnvCfg):
         self.scene.object = None
         self.scene.object3 = None
         self.scene.object2.spawn.mass_props.mass = 0.5
-        configure_part3_workcell(self)
+        if self.use_part3_layout:
+            configure_part3_workcell(self)
+        else:
+            ground = self.scene.ground
+            gx, gy, gz = ground.init_state.pos
+            ground.init_state.pos = (gx, gy, 0.0)
+            ground.spawn.func = spawn_mujoco_floor
+            rx, ry, rz = self.scene.robot.init_state.pos
+            self.scene.robot.init_state.pos = (rx, ry, rz - gz)
 
 
 def spawn_mujoco_floor(prim_path, cfg, translation=None, orientation=None, **kwargs):

@@ -20,7 +20,13 @@ def build_environment(args):
     if not np.isclose(ratio, round(ratio)) or ratio < 1:
         raise ValueError("physics_hz must be an integer multiple of record_hz")
 
-    cfg = SonicDemoG1EnvCfg()
+    cfg = SonicDemoG1EnvCfg(use_part3_layout=getattr(args, "scene", "part3") != "gsr")
+    hand = getattr(args, "hand", "dex3")
+    if hand == "inspire_ftp":
+        from .inspire_hand import configure_inspire_ftp
+        configure_inspire_ftp(cfg)
+    elif hand != "dex3":
+        raise ValueError(f"Unknown hand: {hand}")
     cpu_mujoco = getattr(args, "cpu_mujoco", False)
     if cpu_mujoco:
         from .configuration import configure_mujoco_cpu
@@ -30,6 +36,21 @@ def build_environment(args):
     if scene == "rt758":
         from .rt758_scene import DEFAULT_RT758_ROOT, configure_rt758
         configure_rt758(cfg, getattr(args, "rt758_root", DEFAULT_RT758_ROOT), cfg.seed)
+    elif scene == "gsr":
+        from .gsr_wall_drill.scene import configure
+        configure(cfg)
+        recorded_screw = getattr(args, "recorded_screw_root", None)
+        if recorded_screw is not None:
+            # replay_render: the wall planks are a static prim (not in scene_state). Recordings made before the
+            # wall was moved have the screw root elsewhere; shift the planks by the same offset (screw-relative
+            # layout unchanged) and start the screw there.
+            recorded_screw = np.asarray(recorded_screw, dtype=float)
+            delta = recorded_screw - np.asarray(cfg.scene.wall_screw.init_state.pos, dtype=float)
+            cfg.scene.wall_fixture.init_state.pos = tuple(
+                float(v) for v in np.asarray(cfg.scene.wall_fixture.init_state.pos, dtype=float) + delta)
+            cfg.scene.wall_screw.init_state.pos = tuple(float(v) for v in recorded_screw)
+            print(f"[GSR] replay: recorded screw root {np.round(recorded_screw, 4).tolist()} m; wall planks shifted "
+                  f"{np.round(delta * 100, 2).tolist()} cm (x right, y forward, z up) to match", flush=True)
     elif scene != "part3":
         raise ValueError(f"Unknown scene: {scene}")
     cfg.sim.device = str(getattr(args, "device", "cuda:0"))
@@ -59,7 +80,11 @@ def build_environment(args):
     env = ManagerBasedRLEnv(cfg=cfg)
     from .configuration import require_mjwarp_backend, validate_imported_collisions
     manager = require_mjwarp_backend(env, cpu_mujoco=cpu_mujoco)
-    validate_imported_collisions(manager, cpu_mujoco=cpu_mujoco)
+    if hand == "inspire_ftp":
+        from .inspire_hand import validate_imported_inspire_collisions
+        validate_imported_inspire_collisions(manager, cpu_mujoco=cpu_mujoco, scene=scene)
+    else:
+        validate_imported_collisions(manager, cpu_mujoco=cpu_mujoco)
     cpu_workers = getattr(args, "cpu_workers", 0)
     if cpu_workers:
         import mujoco

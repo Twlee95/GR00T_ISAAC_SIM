@@ -54,8 +54,9 @@ TAG_SIDE = 0.056                                                    # rig.TAG_SI
 # A second table of the same size (0.61 x 0.88 m top, same height and legs) stands directly
 # beside the workbench on the robot's LEFT (course +Y; the G1 faces course +X). On it sits a
 # copy of the course bin (same size BIN_SIZE, same 46 mm walls, same colour) as the place
-# target. Course-frame metres. SONIC_RT758_SIDE_TABLE=0 removes both.
-SIDE_TABLE_ENABLED = os.environ.get("SONIC_RT758_SIDE_TABLE", "1") != "0"
+# target. Course-frame metres. Off by default (user choice 2026-11-30: back to the single course
+# workbench); SONIC_RT758_SIDE_TABLE=1 brings the side/corner tables and their bin back.
+SIDE_TABLE_ENABLED = os.environ.get("SONIC_RT758_SIDE_TABLE", "0") != "0"
 # The middle (in-line) side table between the workbench and the corner table is not created by
 # default; the corner table and its bin keep their positions (they are defined from SIDE_TABLE_CENTER).
 # SONIC_RT758_MIDDLE_TABLE=1 puts it back.
@@ -80,12 +81,12 @@ _SIDE_BIN_DEFAULT_MM = ((CORNER_TABLE_CENTER[0] * 1000.0,
                         if CORNER_TABLE_ENABLED else (420.0, 850.0))
 SIDE_BIN_CENTER = (float(os.environ.get("SONIC_RT758_SIDE_BIN_X_MM", str(_SIDE_BIN_DEFAULT_MM[0]))) / 1000.0,
                    float(os.environ.get("SONIC_RT758_SIDE_BIN_Y_MM", str(_SIDE_BIN_DEFAULT_MM[1]))) / 1000.0)
-# The course bin on the front workbench (BIN_CENTER) is removed; the side-table bin is the only
-# place target. SONIC_RT758_FRONT_BIN=1 puts the front bin back.
-FRONT_BIN_ENABLED = os.environ.get("SONIC_RT758_FRONT_BIN", "0") == "1"
-# The 8 ArUco markers (course camera calibration jig, visual only, no colliders) are not used
-# by the SONIC G1 setup and are not created. SONIC_RT758_ARUCO=1 puts them back.
-ARUCO_ENABLED = os.environ.get("SONIC_RT758_ARUCO", "0") == "1"
+# The course bin on the front workbench (BIN_CENTER) is on by default (user choice 2026-11-30,
+# single course workbench). SONIC_RT758_FRONT_BIN=0 removes it.
+FRONT_BIN_ENABLED = os.environ.get("SONIC_RT758_FRONT_BIN", "1") == "1"
+# The 8 ArUco markers (course camera calibration jig, visual only, no colliders) are created by
+# default (user choice 2026-11-30, single course workbench). SONIC_RT758_ARUCO=0 removes them.
+ARUCO_ENABLED = os.environ.get("SONIC_RT758_ARUCO", "1") == "1"
 _MARK_Z = 0.782 - TABLE_DROP_M                                     # rig.MARKS z (0.782) lowered with the table
 MARKS = {0: (0.33, -0.406, _MARK_Z), 1: (0.49, -0.406, _MARK_Z), 2: (0.68, -0.285, _MARK_Z),   # rig.MARKS
          3: (0.33, 0.406, _MARK_Z), 4: (0.49, 0.406, _MARK_Z), 5: (0.68, 0.285, _MARK_Z),
@@ -102,16 +103,17 @@ HULL_VERTEX_LIMIT, HULL_MIN_THICKNESS_M = 128, 0.00005              # scene.work
 # Peg base (blue body, part.urdf collision c00: 72 x 54 x 21 mm, z 0..21) is extended
 # downward (-z) to this height so Dex3 has more to grasp; pin, tip and socket fit are
 # unchanged. Mass/COM/inertia include the extension as solid course material
-# (COURSE_DENSITY_KG_M3). Set SONIC_RT758_PEG_BASE_MM=21 for the course geometry.
+# (COURSE_DENSITY_KG_M3). Default 21 = course geometry (user choice 2026-11-30, was 54);
+# SONIC_RT758_PEG_BASE_MM=54 brings the extended base back.
 COURSE_PEG_BASE_HEIGHT_M = 0.021                                    # part.urdf c00 box z
-PEG_BASE_HEIGHT_M = float(os.environ.get("SONIC_RT758_PEG_BASE_MM", "54")) / 1000.0
+PEG_BASE_HEIGHT_M = float(os.environ.get("SONIC_RT758_PEG_BASE_MM", "21")) / 1000.0
 PEG_BASE_EXTENSION_M = max(0.0, PEG_BASE_HEIGHT_M - COURSE_PEG_BASE_HEIGHT_M)
 # Socket (orange, 84 x 66 x 39 mm, floor box c00 z 0..6) is extended downward the same way to
 # this total height; top face, bore depth and fit are unchanged. Its mass stays the URDF mass
-# (then BLOCK_MASS_SCALE); only COM/inertia include the extension. SONIC_RT758_SOCKET_MM=39
-# restores the course geometry.
+# (then BLOCK_MASS_SCALE); only COM/inertia include the extension. Default 39 = course geometry
+# (user choice 2026-11-30, was 54); SONIC_RT758_SOCKET_MM=54 brings the extension back.
 COURSE_SOCKET_HEIGHT_M = 0.039                                      # _1_blocks.py sections z 0..39
-SOCKET_HEIGHT_M = float(os.environ.get("SONIC_RT758_SOCKET_MM", "54")) / 1000.0
+SOCKET_HEIGHT_M = float(os.environ.get("SONIC_RT758_SOCKET_MM", "39")) / 1000.0
 SOCKET_EXTENSION_M = max(0.0, SOCKET_HEIGHT_M - COURSE_SOCKET_HEIGHT_M)
 COURSE_DENSITY_KG_M3 = 1180.0                                       # sim/_1_blocks.py DENSITY
 # Mass/inertia multiplier for every block, peg (after the extension) and socket
@@ -122,7 +124,7 @@ BLOCK_MASS_SCALE = float(os.environ.get("SONIC_RT758_MASS_SCALE", "0.25"))
 # --- placement in the SONIC world -------------------------------------------
 FRAME_YAW_RAD = pi / 2                       # course +X -> world +Y (G1 start heading)
 FRAME_ORIGIN = (0.0, 0.0, 0.0)               # world position of the RB-Y1 base origin
-ROBOT_XY_IN_FRAME = (0.0, 0.0)               # G1 pelvis at the RB-Y1 base origin
+ROBOT_XY_IN_FRAME = (float(os.environ.get("SONIC_RT758_ROBOT_FORWARD_M", "0.0")), 0.0)  # G1 pelvis (+X forward)
 
 PART_PREFIX = "RT758_"
 
