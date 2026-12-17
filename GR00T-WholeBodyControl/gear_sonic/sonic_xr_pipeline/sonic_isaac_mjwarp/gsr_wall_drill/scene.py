@@ -69,6 +69,11 @@ GRASP_MIMIC = {"thumb_3": ("thumb_2", .8024), "thumb_4": ("thumb_3", .9487), "in
                "middle_2": ("middle_1", 1.0843), "ring_2": ("ring_1", 1.0843), "little_2": ("little_1", 1.0843)}
 RELEASE_FINGERS = {3: "middle_1", 4: "ring_1", 5: "little_1"}  # inspire_hand.LEADER_JOINTS index -> joint
 RELEASE_TICKS = 20  # 0.1 s at 200 Hz physics
+# SONIC_GSR_TRIGGER_CAP=<rad> (default off): once the trigger reaches full stroke, cap the right index_1
+# target at (its angle at that moment + this margin) so the finger stops pushing past the trigger
+# (fingertip force up to ~29 N at the 3000 g cap vs trigger spring <= 2.9 N). Cleared below 80 % stroke.
+_TRIGGER_CAP_ENV = os.environ.get("SONIC_GSR_TRIGGER_CAP", "").strip()
+TRIGGER_CAP = float(_TRIGGER_CAP_ENV) if _TRIGGER_CAP_ENV else None
 
 def drill_support():
     support = os.environ.get("SONIC_GSR_DRILL_SUPPORT", "hand").strip().lower()
@@ -244,6 +249,7 @@ class DrillTask:
 
     def reset(self):
         self.closed_ticks = 0
+        self.index_cap = None
         if self.held:
             self.attached = True
             self.env.inspire_target_floor = dict(self.grasp_floor)
@@ -327,6 +333,8 @@ class DrillTask:
                 print("[GSR] right hand closed on the grip: attachment released, drill held by finger contact",
                       flush=True)
         press = to_numpy(self.drill.data.joint_pos)[0, self.trigger]
+        if TRIGGER_CAP is not None:
+            self._trigger_cap(press)
         pos = to_numpy(self.screw.data.joint_pos)[0]
         self.wood.update(pos[self.slide])
         self.speed_buf[0, self.motor] = self.clutch.command(m.speed(press, self.gear),pos[self.slide])
@@ -337,6 +345,26 @@ class DrillTask:
         if not self.success and m.seated(pos[self.slide], pos[self.turn]):
             self.success = True
             print("[GSR] Screw seated. Insertion reached 15 mm.", flush=True)
+
+    def _trigger_cap(self, press):
+        from ...sonic_isaac.environment import to_numpy
+        robot = self.env.scene["robot"]
+        if getattr(self, "index_joint", None) is None:
+            self.index_joint = list(robot.joint_names).index("right_index_1_joint")
+        ceiling = dict(getattr(self.env, "inspire_target_ceiling", None) or {})
+        if press >= .95 * m.STROKE:
+            if getattr(self, "index_cap", None) is None:
+                q = float(to_numpy(robot.data.joint_pos)[0, self.index_joint])
+                self.index_cap = q + TRIGGER_CAP
+                print(f"[GSR] trigger full stroke: right index_1 target capped at {self.index_cap:.3f} rad "
+                      f"(q {q:.3f} + {TRIGGER_CAP:g})", flush=True)
+            ceiling[self.index_joint] = self.index_cap
+        elif press < .8 * m.STROKE:
+            self.index_cap = None
+            ceiling.pop(self.index_joint, None)
+        elif getattr(self, "index_cap", None) is not None:
+            ceiling[self.index_joint] = self.index_cap
+        self.env.inspire_target_ceiling = ceiling
 
     def update(self, sim_time):
         return self.success
