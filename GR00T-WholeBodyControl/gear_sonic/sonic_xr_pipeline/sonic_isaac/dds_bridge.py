@@ -10,6 +10,10 @@ rad/s, while odometry velocity is explicitly WORLD-frame m/s and rad/s.
 from __future__ import annotations
 
 import os
+import os
+import select
+import subprocess
+import sys
 import threading
 import time
 import operator
@@ -115,6 +119,172 @@ def compute_pd_torque(q, dq, q_target, dq_target, kp, kd, tau_ff, effort_limits,
     return result
 
 
+_STATE_FIELDS = (
+    ("body_q", 29), ("body_dq", 29), ("body_ddq", 29), ("body_tau_est", 29),
+    ("floating_base_pose", 7), ("floating_base_vel_world", 6),
+    ("floating_base_acc_body", 3), ("base_ang_vel_body", 3),
+    ("secondary_imu_quat", 4), ("torso_ang_vel_body", 3),
+    ("left_hand_q", 7), ("left_hand_dq", 7), ("right_hand_q", 7), ("right_hand_dq", 7),
+)
+# One record = all state fields + sim_time + state_seq (low32, high32), as float64.
+_RECORD_DOUBLES = sum(size for _, size in _STATE_FIELDS) + 3
+_RECORD_BYTES = _RECORD_DOUBLES * 8
+assert _RECORD_BYTES <= select.PIPE_BUF  # one record is written atomically
+
+
+def _state_topics():
+    from unitree_sdk2py.idl.default import (
+        unitree_hg_msg_dds__LowState_ as LowStateDefault,
+        unitree_hg_msg_dds__IMUState_ as IMUStateDefault,
+        unitree_hg_msg_dds__HandState_ as HandStateDefault,
+        unitree_hg_msg_dds__OdoState_ as OdoStateDefault,
+    )
+    from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_, IMUState_, HandState_, OdoState_
+
+    return (
+        ("body", "rt/lowstate", LowState_, LowStateDefault),
+        ("torso", "rt/secondary_imu", IMUState_, IMUStateDefault),
+        ("odom", "rt/odostate", OdoState_, OdoStateDefault),
+        ("left_hand", "rt/dex3/left/state", HandState_, HandStateDefault),
+        ("right_hand", "rt/dex3/right/state", HandState_, HandStateDefault),
+    )
+
+
+def _fill_messages(messages, arrays, sim_time, state_seq, flags):
+    low = messages["body"]
+    for index in range(29):
+        motor = low.motor_state[index]
+        for attr, key in (("q", "body_q"), ("dq", "body_dq"), ("ddq", "body_ddq"), ("tau_est", "body_tau_est")):
+            setattr(motor, attr, float(arrays[key][index]))
+    low.tick = int(sim_time * 1000) % (1 << 32)
+    low.reserve[:] = [SONIC_SYNC_MAGIC, state_seq & 0xFFFFFFFF, state_seq >> 32, flags]
+    low.imu_state.quaternion[:] = arrays["floating_base_pose"][3:].tolist()
+    low.imu_state.gyroscope[:] = arrays["base_ang_vel_body"].tolist()
+    low.imu_state.accelerometer[:] = arrays["floating_base_acc_body"].tolist()
+    torso = messages["torso"]
+    torso.quaternion[:] = arrays["secondary_imu_quat"].tolist()
+    torso.gyroscope[:] = arrays["torso_ang_vel_body"].tolist()
+    odom = messages["odom"]
+    odom.tick = low.tick
+    odom.position[:] = arrays["floating_base_pose"][:3].tolist()
+    odom.orientation[:] = arrays["floating_base_pose"][3:].tolist()
+    odom.linear_velocity[:] = arrays["floating_base_vel_world"][:3].tolist()
+    odom.angular_velocity[:] = arrays["floating_base_vel_world"][3:].tolist()
+    for side in ("left_hand", "right_hand"):
+        for index in range(7):
+            motor = messages[side].motor_state[index]
+            motor.q = float(arrays[side + "_q"][index])
+            motor.dq = float(arrays[side + "_dq"][index])
+
+
+def _write_messages(publishers, messages):
+    # Ancillary state first: LowState is the message the controller keys on.
+    for key in (*[key for key in publishers if key != "body"], "body"):
+        if publishers[key].Write(messages[key]) is False:
+            raise RuntimeError(f"DDS state publication failed for {key}")
+
+
+def _publisher_process_main(ready_fd):
+    """Helper process: read state records from stdin and publish the newest one."""
+    import signal
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # exit on EOF, not on Ctrl+C
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher
+
+    ChannelFactoryInitialize(0, "lo")
+    publishers, messages = {}, {}
+    # Same rule as DDSBridge._write_state: these topics are not published with STATE_MIN.
+    skip = ("odom", "left_hand", "right_hand") if os.environ.get("SONIC_DDS_STATE_MIN", "0") == "1" else ()
+    for key, topic, kind, default in _state_topics():
+        messages[key] = default()
+        if key in skip:
+            continue
+        publisher = ChannelPublisher(topic, kind)
+        publisher.Init()
+        publishers[key] = publisher
+    print(f"[SONIC-DDS-PROC] helper pid={os.getpid()} publishes: {', '.join(publishers)}", flush=True)
+    os.write(ready_fd, b"R")
+    os.close(ready_fd)
+
+    fd, parent, buffer = 0, os.getppid(), bytearray()
+    sent = skipped = 0
+    eof = False
+    while not eof:
+        if not select.select([fd], [], [], 0.5)[0]:
+            if os.getppid() != parent:
+                break  # the simulator is gone: never keep publishing its state
+            continue
+        # Drain everything that is queued, then publish only the newest record.
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                eof = True
+                break
+            buffer += chunk
+            if not select.select([fd], [], [], 0)[0]:
+                break
+        count = len(buffer) // _RECORD_BYTES
+        if eof or not count:
+            continue
+        record = np.frombuffer(bytes(buffer[(count - 1) * _RECORD_BYTES:count * _RECORD_BYTES]), dtype=np.float64)
+        del buffer[:count * _RECORD_BYTES]
+        skipped += count - 1
+        arrays, offset = {}, 0
+        for name, size in _STATE_FIELDS:
+            arrays[name] = record[offset:offset + size]
+            offset += size
+        sim_time = float(record[offset])
+        state_seq = int(record[offset + 1]) | (int(record[offset + 2]) << 32)
+        _fill_messages(messages, arrays, sim_time, state_seq, 0)
+        _write_messages(publishers, messages)
+        sent += 1
+        if sent % 2000 == 0:
+            print(f"[SONIC-DDS-PROC] sent={sent} skipped={skipped}", flush=True)
+    print(f"[SONIC-DDS-PROC] exit: sent={sent} skipped={skipped}", flush=True)
+
+
+class _StatePublisherProcess:
+    def __init__(self, timeout_s=30.0):
+        ready_read, ready_write = os.pipe()
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if path)
+        code = f"from {__name__} import _publisher_process_main; _publisher_process_main({ready_write})"
+        self.dropped = 0
+        self._process = subprocess.Popen([sys.executable, "-u", "-c", code],
+                                         stdin=subprocess.PIPE, pass_fds=(ready_write,), env=env)
+        os.close(ready_write)
+        try:
+            if not select.select([ready_read], [], [], timeout_s)[0] or os.read(ready_read, 1) != b"R":
+                self.close()
+                raise RuntimeError("DDS publisher process did not start (see messages above)")
+        finally:
+            os.close(ready_read)
+        os.set_blocking(self._process.stdin.fileno(), False)
+
+    def send(self, arrays, sim_time, state_seq):
+        record = np.concatenate([arrays[name] for name, _ in _STATE_FIELDS]
+                                + [np.array([sim_time, state_seq & 0xFFFFFFFF, state_seq >> 32], dtype=np.float64)])
+        try:
+            os.write(self._process.stdin.fileno(), record.tobytes())
+        except BlockingIOError:
+            self.dropped += 1  # helper is far behind; physics must not wait
+        except (BrokenPipeError, ValueError) as error:
+            raise RuntimeError("DDS publisher process has exited") from error
+
+    def close(self):
+        try:
+            self._process.stdin.close()  # EOF ends the helper
+        except OSError:
+            pass
+        try:
+            self._process.wait(2.0)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        if self.dropped:
+            print(f"[SONIC-DDS-PROC] records dropped by the simulator: {self.dropped}", flush=True)
+
+
 class DDSBridge:
     """Snapshot-based command transport; callbacks never access Isaac objects.
 
@@ -139,6 +309,7 @@ class DDSBridge:
         self._channels = []
         self._publishers = {}
         self._messages = {}
+        self._state_process = None
         # Random per-instance base prevents old DDS/controller sessions matching
         # the first request of a new bridge. No reset may reuse a sequence.
         self._state_sequence = secrets.randbits(63)
@@ -190,6 +361,9 @@ class DDSBridge:
             subscriber = ChannelSubscriber(topic, kind)
             self._channels.append(subscriber)
             subscriber.Init(lambda message, group=group: self._on_command(group, message), 1)
+        if os.environ.get("SONIC_DDS_PROCESS") == "1":
+            self._state_process = _StatePublisherProcess()
+            print("[SONIC-DDS-PROC] state publishing runs in a helper process", flush=True)
 
     def _on_command(self, group, message, *, received_ns=None):
         """SDK callback: validate/copy the complete message before atomic swap."""
@@ -493,31 +667,16 @@ class DDSBridge:
                     raise OverflowError("DDS state sequence exhausted")
                 self._state_sequence += 1
                 state_seq = self._state_sequence
-            low = self._messages["body"]
-            for index in range(29):
-                motor = low.motor_state[index]
-                for attr, key in (("q", "body_q"), ("dq", "body_dq"), ("ddq", "body_ddq"), ("tau_est", "body_tau_est")):
-                    setattr(motor, attr, float(arrays[key][index]))
-            low.tick = int(sim_time * 1000) % (1 << 32)
-            low.reserve[:] = [SONIC_SYNC_MAGIC, state_seq & 0xFFFFFFFF, state_seq >> 32,
-                              SONIC_SYNC_REQUEST if request_command else 0]
-            low.imu_state.quaternion[:] = arrays["floating_base_pose"][3:].tolist()
-            low.imu_state.gyroscope[:] = arrays["base_ang_vel_body"].tolist()
-            low.imu_state.accelerometer[:] = arrays["floating_base_acc_body"].tolist()
-            torso = self._messages["torso"]
-            torso.quaternion[:] = arrays["secondary_imu_quat"].tolist()
-            torso.gyroscope[:] = arrays["torso_ang_vel_body"].tolist()
-            odom = self._messages["odom"]
-            odom.tick = low.tick
-            odom.position[:] = arrays["floating_base_pose"][:3].tolist()
-            odom.orientation[:] = arrays["floating_base_pose"][3:].tolist()
-            odom.linear_velocity[:] = arrays["floating_base_vel_world"][:3].tolist()
-            odom.angular_velocity[:] = arrays["floating_base_vel_world"][3:].tolist()
-            for side in ("left_hand", "right_hand"):
-                for index in range(7):
-                    motor = self._messages[side].motor_state[index]
-                    motor.q = float(arrays[side + "_q"][index])
-                    motor.dq = float(arrays[side + "_dq"][index])
+            if self._state_process is not None:
+                if not request_command:
+                    self._state_process.send(arrays, sim_time, state_seq)
+                    return state_seq
+                # Lockstep needs publish-then-ACK ordering: stop the helper for
+                # good and publish from this process from now on.
+                self._state_process.close()
+                self._state_process = None
+            _fill_messages(self._messages, arrays, sim_time, state_seq,
+                           SONIC_SYNC_REQUEST if request_command else 0)
             with self._lock:
                 if request_command:
                     self._completed_request = None
@@ -538,6 +697,9 @@ class DDSBridge:
             self._pending_request = None
             self._completed_request = None
             self._command_condition.notify_all()
+        if self._state_process is not None:
+            self._state_process.close()
+            self._state_process = None
         for channel in reversed(self._channels):
             try:
                 channel.Close()

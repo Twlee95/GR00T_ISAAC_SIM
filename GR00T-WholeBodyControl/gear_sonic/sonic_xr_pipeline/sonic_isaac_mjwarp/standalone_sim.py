@@ -542,6 +542,17 @@ def main(argv=None):
         print(f"[SONIC-SIM] READY: {transport}; XR={args.xr}; no Teleop or policy subprocess", flush=True)
         apply_render_overrides("ready")
         print_render_settings("ready")
+        frame_catchup_s = max(0.0, float(os.environ.get("SONIC_FRAME_CATCHUP_MS") or 0.0)) * 1e-3
+        print(f"[SONIC-SIM] frame catch-up limit {frame_catchup_s * 1e3:.1f} ms", flush=True)
+        # SONIC_MAIN_CPUS="5-9,15-19": pin only this (main simulation) thread; other threads keep theirs.
+        main_cpus = os.environ.get("SONIC_MAIN_CPUS", "").strip()
+        if main_cpus:
+            cores = set()
+            for part in main_cpus.split(","):
+                first, _, last = part.partition("-")
+                cores.update(range(int(first), int(last or first) + 1))
+            os.sched_setaffinity(0, cores)
+            print(f"[SONIC-SIM] main thread pinned to cores {sorted(os.sched_getaffinity(0))}", flush=True)
         deadline = time.monotonic()
         view_started = deadline
         frames = 0
@@ -840,8 +851,9 @@ def main(argv=None):
             if remaining > 0:
                 time.sleep(remaining)
             else:
-                # Do not burst through old deadlines after a slow render.
-                deadline = time.monotonic()
+                # Do not burst through old deadlines after a slow render: keep at most
+                # SONIC_FRAME_CATCHUP_MS of lateness for the next frames to repay.
+                deadline = max(deadline, time.monotonic() - frame_catchup_s)
         received = adapter.bridge.latest_receive_sequence()
         print(f"[SONIC-SIM] STOP: frames={frames}, simulation_seconds={sim_time:.3f}, "
               f"dds_body_commands={received}", flush=True)

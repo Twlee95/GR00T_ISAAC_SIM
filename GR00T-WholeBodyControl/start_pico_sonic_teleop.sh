@@ -13,4 +13,9 @@ if [[ "${1:-}" != --help && "${1:-}" != -h ]]; then
         export SONIC_REUSE_CLOUDXR=1
     fi
 fi
-exec python3 -u -m gear_sonic.sonic_xr_pipeline.sonic_isaac.standalone_teleop "$@"
+# DGX Spark (aarch64) only: CPU cores for this terminal. SONIC_T1_CPUS= (empty) turns it off.
+sonic_cpus=()
+if [[ "$(uname -m)" == aarch64 && -n "${SONIC_T1_CPUS-0-4}" ]]; then
+    sonic_cpus=(taskset -c "${SONIC_T1_CPUS-0-4}")
+fi
+exec "${sonic_cpus[@]}" python3 -u -m gear_sonic.sonic_xr_pipeline.sonic_isaac.standalone_teleop "$@"

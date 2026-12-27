@@ -112,6 +112,18 @@ def quat_inverse_apply_wxyz(quat, vector):
     vector = np.asarray(vector, dtype=np.float64)
     if quat.shape[-1] != 4 or vector.shape[-1] != 3:
         raise ValueError("Expected quaternion (...,4) and vector (...,3)")
+    if quat.ndim == 1 and vector.ndim == 1:
+        # Same formula written out: numpy.cross is slow for one 3-vector (called 12x per frame).
+        w, x, y, z = quat.tolist()
+        a, b, c = vector.tolist()
+        length = math.sqrt(w * w + x * x + y * y + z * z)
+        if not math.isfinite(length) or length < 1e-8:
+            raise ValueError("Invalid quaternion")
+        w, x, y, z = w / length, -x / length, -y / length, -z / length
+        tx, ty, tz = 2 * (y * c - z * b), 2 * (z * a - x * c), 2 * (x * b - y * a)
+        return np.array([a + w * tx + y * tz - z * ty,
+                         b + w * ty + z * tx - x * tz,
+                         c + w * tz + x * ty - y * tx])
     norm = np.linalg.norm(quat, axis=-1, keepdims=True)
     if not np.isfinite(quat).all() or np.any(norm < 1e-8):
         raise ValueError("Invalid quaternion")
