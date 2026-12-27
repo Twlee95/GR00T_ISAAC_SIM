@@ -141,6 +141,14 @@ class InspireRetargeter:
         return np.asarray(q)[self.order[side]]
 
 
+def make_dds_publisher():
+    if os.environ.get("SONIC_INSPIRE_TRANSPORT", "zmq").strip().lower() == "zmq":
+        return None
+    from gear_sonic.utils.teleop import inspire_dds
+
+    return inspire_dds.InspireDDSPublisher() if inspire_dds.enabled() else None
+
+
 class InspireHandRetargetPublisher:
     """Latest-sample hand buffer + retarget/publish worker (keeps the DeviceIO poll thread light)."""
 
@@ -148,9 +156,11 @@ class InspireHandRetargetPublisher:
         import zmq
 
         self._retargeter = InspireRetargeter()
+        self._dds = make_dds_publisher()  # SONIC_INSPIRE_TRANSPORT=dds; None = ZMQ
         self._socket = zmq.Context.instance().socket(zmq.PUB)
         self._socket.setsockopt(zmq.SNDHWM, 2)
-        self._socket.bind(f"tcp://*:{port}")
+        if self._dds is None:
+            self._socket.bind(f"tcp://*:{port}")
         self._period = 1.0 / rate_hz
         self._lock = threading.Lock()
         self._latest = {"left": None, "right": None}
@@ -211,7 +221,10 @@ class InspireHandRetargetPublisher:
                 if self._capture is not None:
                     self._write_capture(started, side, sample, message[side])
             if "left" in message or "right" in message:
-                self._socket.send(TOPIC + b" " + json.dumps(message).encode())
+                if self._dds is not None:
+                    self._dds.send(message)
+                else:
+                    self._socket.send(TOPIC + b" " + json.dumps(message).encode())
                 count += 1
             if started - last_report >= 5.0:
                 print(f"[INSPIRE-RETARGET] {count / (started - last_report):.1f} msg/s; last "
@@ -236,6 +249,8 @@ class InspireHandRetargetPublisher:
         self._stop.set()
         self._thread.join(timeout=1.0)
         self._socket.close(linger=0)
+        if self._dds is not None:
+            self._dds.close()
 
 
 # --- Controller input (SONIC_INSPIRE_INPUT=controller) -----------------------------------------------
@@ -256,9 +271,11 @@ class InspireControllerPublisher:
     def __init__(self, port=PORT, rate_hz=RATE_HZ):
         import zmq
 
+        self._dds = make_dds_publisher()  # SONIC_INSPIRE_TRANSPORT=dds; None = ZMQ
         self._socket = zmq.Context.instance().socket(zmq.PUB)
         self._socket.setsockopt(zmq.SNDHWM, 2)
-        self._socket.bind(f"tcp://*:{port}")
+        if self._dds is None:
+            self._socket.bind(f"tcp://*:{port}")
         self._period = 1.0 / rate_hz
         self._next = 0.0
         self._last_report = time.monotonic()
@@ -288,7 +305,10 @@ class InspireControllerPublisher:
             if inputs is not None:
                 message[side] = self.joints(inputs["trigger_value"], inputs["squeeze_value"])
         if "left" in message or "right" in message:
-            self._socket.send(TOPIC + b" " + json.dumps(message).encode())
+            if self._dds is not None:
+                self._dds.send(message)
+            else:
+                self._socket.send(TOPIC + b" " + json.dumps(message).encode())
             self._count += 1
         if now - self._last_report >= 5.0:
             print(f"[INSPIRE-CONTROLLER] {self._count / (now - self._last_report):.1f} msg/s; last "
@@ -298,6 +318,8 @@ class InspireControllerPublisher:
 
     def close(self):
         self._socket.close(linger=0)
+        if self._dds is not None:
+            self._dds.close()
 
 
 def make_publisher():

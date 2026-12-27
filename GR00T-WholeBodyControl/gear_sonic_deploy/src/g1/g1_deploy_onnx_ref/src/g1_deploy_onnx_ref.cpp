@@ -4000,6 +4000,20 @@ class G1Deploy {
           break;
 
         case ProgramState::WAIT_FOR_CONTROL:
+          // Simulator session (SONIC_SIM_READY_FILE is set by policy_session.py): the simulator can
+          // stall while it loads or connects XR. Control has not started, so wait for LowState.
+          if (std::getenv("SONIC_SIM_READY_FILE")) {
+            static bool sim_state_lost = false;
+            const auto sim_state = low_state_buffer_.GetDataWithTime();
+            const bool stale = !sim_state.data ||
+                std::chrono::steady_clock::now() - sim_state.timestamp > LOW_STATE_ABSENT_THRESHOLD;
+            if (stale != sim_state_lost) {
+              sim_state_lost = stale;
+              std::cout << (stale ? "[SIM-WAIT] LowState paused before control; waiting for the simulator"
+                                  : "[SIM-WAIT] LowState is back") << std::endl;
+            }
+            if (stale) break;
+          }
           if (!CheckSafety()) {
             std::cout << "[ERROR] Safety check failed, cannot start control." << std::endl;
             operator_state.stop = true;

@@ -114,6 +114,7 @@ class InspireRetargetSubscriber:
         self._socket.setsockopt(zmq.SUBSCRIBE, RETARGET_TOPIC)
         self._socket.connect(endpoint)
         self._zmq = zmq
+        self._dds = None
         self.latest = {"left": None, "right": None}
         self.received_at = {"left": 0.0, "right": 0.0}
         self.active = {"left": False, "right": False}
@@ -127,6 +128,7 @@ class InspireRetargetSubscriber:
         import json
         import time
 
+        self._receive_dds()
         try:
             while True:
                 message = self._socket.recv(flags=self._zmq.NOBLOCK)
@@ -151,8 +153,30 @@ class InspireRetargetSubscriber:
             targets[side] = self.latest[side] if fresh else None
         return targets
 
+    def _receive_dds(self):
+        if self._dds is None:
+            return
+        for side, (values, sent) in self._dds.poll().items():
+            self.latest[side] = np.clip(np.asarray(values, dtype=np.float64), self._lower, self._upper)
+            self.received_at[side] = sent
+
     def close(self):
         self._socket.close(linger=0)
+        if self._dds is not None:
+            self._dds.close()
+
+
+def make_retarget_subscriber():
+    """ZMQ from T1 (default) or DDS rt/inspire_hand/ctrl/l|r (SONIC_INSPIRE_TRANSPORT=dds)."""
+    if os.environ.get("SONIC_INSPIRE_TRANSPORT", "zmq").strip().lower() == "zmq":
+        return InspireRetargetSubscriber()
+    from gear_sonic.utils.teleop import inspire_dds
+
+    if not inspire_dds.enabled():
+        return InspireRetargetSubscriber()
+    subscriber = InspireRetargetSubscriber("inproc://sonic-inspire-dds-unused")
+    subscriber._dds = inspire_dds.InspireDDSReader()
+    return subscriber
 
 
 # --------------------------------------------------------------------------- configuration
@@ -533,7 +557,7 @@ class InspireIsaacAdapter(IsaacAdapter):
         self.bridge = bridge if bridge is not None else DDSBridge(timeout_s=command_timeout)
         self._applied_drive_gains = {"stiffness": None, "damping": None}
         self.perf = None
-        self.inspire_retarget = InspireRetargetSubscriber()
+        self.inspire_retarget = make_retarget_subscriber()
         env.inspire_retarget = self.inspire_retarget  # read-only for scene tasks (GSR hand-held drill release)
         self.hold_override = {}
         for item in filter(None, (part.strip() for part in os.environ.get("SONIC_INSPIRE_HOLD", "").split(","))):
